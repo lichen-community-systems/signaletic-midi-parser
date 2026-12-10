@@ -30,6 +30,7 @@ function(add_parser_test name source standard_property standard)
 endfunction()
 
 add_parser_test(test-signaletic-midi-parser test-signaletic-midi-parser.c C_STANDARD 11)
+add_parser_test(test-event-api test-event-api.c C_STANDARD 11)
 add_parser_test(test-header-c99 test-header.c C_STANDARD 99)
 add_parser_test(test-header-c11 test-header.c C_STANDARD 11)
 add_parser_test(test-header-cxx14 test-header.cpp CXX_STANDARD 14)

@@ -5,8 +5,10 @@ arm_toolchain := justfile_directory() / "cmake/arm-none-eabi.cmake"
 fuzzer := "build/fuzz/tests/fuzz/fuzz-parser"
 cppcheck := "cppcheck;--enable=warning,style,performance,portability;--check-level=exhaustive;--std=c99;--error-exitcode=1;--suppress=missingIncludeSystem"
 coverage_flags := "-fprofile-instr-generate -fcoverage-mapping"
-cbmc_input_size := "24"
+cbmc_input_size := "8"
+cbmc_focused_input_size := "24"
 cbmc_max_sysex_buffer_size := "16"
+cbmc_checks := "--unsigned-overflow-check --pointer-overflow-check --conversion-check --memory-leak-check --unwinding-assertions --compact-trace"
 pico_board := "pico2"
 on_device_testing := env("ON_DEVICE_TESTING_PATH", justfile_directory() / "tests/lib/on-device-testing")
 
@@ -47,8 +49,7 @@ compile-arm *args:
   arm-none-eabi-size build/arm/libsignaletic_midi_parser.a
 
 # Use CBMC to check that the parser stays within memory bounds and doesn't overflow.
-model-check:
-  cbmc tests/model-check/feed-bytes.c src/signaletic-midi-parser.c -I include --c99 '-DINPUT_SIZE={{cbmc_input_size}}' '-DMAX_SYSEX_BUFFER_SIZE={{cbmc_max_sysex_buffer_size}}' --unwind "$(({{cbmc_input_size}} + 1))" --unsigned-overflow-check --pointer-overflow-check --conversion-check --memory-leak-check --compact-trace
+model-check: (run-model-check cbmc_input_size) (run-model-check cbmc_focused_input_size "-DFIXED_SYSEX_BUFFER_SIZE=4") (run-model-check cbmc_focused_input_size "-DFIXED_SYSEX_BUFFER_SIZE=16")
 
 # Compile and run the tests, the static analysis, and the model check.
 check: test analyze model-check compile compile-arm
@@ -103,3 +104,7 @@ build-fuzzer dir sanitizers cflags="":
 build-device:
   cmake -S tests/device -B build/device -DCMAKE_BUILD_TYPE=Release '-DPICO_BOARD={{pico_board}}' '-DON_DEVICE_TESTING_PATH={{on_device_testing}}'
   cmake --build build/device
+
+[private]
+run-model-check input_size options="":
+  cbmc tests/model-check/feed-bytes.c -I include -I src --c99 '-DINPUT_SIZE={{input_size}}' '-DMAX_SYSEX_BUFFER_SIZE={{cbmc_max_sysex_buffer_size}}' {{options}} --unwind "$(({{input_size}} + 1))" --unwindset sig_MidiParser_nextEvent.0:2 {{cbmc_checks}}

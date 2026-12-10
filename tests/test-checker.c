@@ -9,50 +9,19 @@
 #include "signaletic-midi-parser-test-support.h"
 
 #define SYSEX_BUFFER_SIZE 4
-#define MAX_RECORDED_BYTES 64
-
-struct Recorder {
-    struct sig_MidiParser_Callbacks callbacks;
-    uint8_t bytes[MAX_RECORDED_BYTES];
-    size_t numBytes;
-    size_t numEvents;
-};
-
-static void record(void* context, const uint8_t* bytes, size_t size) {
-    struct Recorder* recorder = (struct Recorder*) context;
-    TEST_ASSERT_LESS_OR_EQUAL_size_t(MAX_RECORDED_BYTES,
-        recorder->numBytes + size);
-    memcpy(recorder->bytes + recorder->numBytes, bytes, size);
-    recorder->numBytes += size;
-    recorder->numEvents++;
-}
 
 static uint8_t sysexBuffer[SYSEX_BUFFER_SIZE];
 static struct sig_MidiParser parser;
 static struct sig_MidiParserChecker checker;
-static struct Recorder recorder;
 
 void setUp(void) {
-    recorder = (struct Recorder) {{record, record, record}, {0}, 0, 0};
-    sig_MidiParserChecker_init(&checker, &parser, &recorder.callbacks,
-        &recorder);
+    sig_MidiParserChecker_init(&checker, &parser);
     enum sig_MidiParser_Status status = sig_MidiParser_init(&parser,
-        sysexBuffer, sizeof(sysexBuffer), &sig_MidiParserChecker_callbacks,
-        &checker);
+        sysexBuffer, sizeof(sysexBuffer));
     TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_SUCCESS, status);
 }
 
 void tearDown(void) {}
-
-void test_sig_MidiParserChecker_forwardsEventsToNextCallbacks(void) {
-    const uint8_t bytes[] = {0x90, 0x3C, 0x40, 0xF0, 0x01, 0x02, 0x03, 0x04, 0xF7};
-
-    sig_MidiParser_feedBytes(&parser, bytes, sizeof(bytes));
-
-    TEST_ASSERT_EQUAL_size_t(3, recorder.numEvents);
-    TEST_ASSERT_EQUAL_size_t(sizeof(bytes), recorder.numBytes);
-    TEST_ASSERT_EQUAL_HEX8_ARRAY(bytes, recorder.bytes, sizeof(bytes));
-}
 
 void test_sig_MidiParserChecker_rejectsMessageWithoutStatusByte(void) {
     const uint8_t message[] = {0x3C, 0x40};
@@ -91,16 +60,6 @@ void test_sig_MidiParserChecker_rejectsDataByteAboveSevenBits(void) {
         sig_MidiParserChecker_checkMessage(&checker, noteOn, sizeof(noteOn));
 
     TEST_ASSERT_EQUAL_INT(sig_MidiParserChecker_Violation_MESSAGE_DATA_BYTE,
-        violation);
-}
-
-void test_sig_MidiParserChecker_rejectsMessageOutsideParser(void) {
-    const uint8_t noteOn[] = {0x90, 0x3C, 0x40};
-
-    enum sig_MidiParserChecker_Violation violation =
-        sig_MidiParserChecker_checkMessage(&checker, noteOn, sizeof(noteOn));
-
-    TEST_ASSERT_EQUAL_INT(sig_MidiParserChecker_Violation_DATA_OUTSIDE_PARSER,
         violation);
 }
 
@@ -177,12 +136,18 @@ void test_sig_MidiParserChecker_rejectsSysexMessageThatDoesNotEnd(void) {
         violation);
 }
 
-void test_sig_MidiParserChecker_recordsFirstViolationFromCallbacks(void) {
-    const uint8_t noteOn[] = {0x90, 0x3C};
+void test_sig_MidiParserChecker_recordsFirstViolation(void) {
+    struct sig_MidiEvent noteOn = {0};
+    noteOn.type = sig_MidiEventType_MESSAGE;
+    noteOn.message = (struct sig_MidiMessage) {{0x90, 0x3C, 0}, 2};
     const uint8_t end[] = {0x04, 0xF7};
+    struct sig_MidiEvent sysexEnd = {0};
+    sysexEnd.type = sig_MidiEventType_SYSEX_END;
+    sysexEnd.sysexData = end;
+    sysexEnd.sysexSize = sizeof(end);
 
-    sig_MidiParserChecker_callbacks.onMessage(&checker, noteOn, sizeof(noteOn));
-    sig_MidiParserChecker_callbacks.onSysexEnd(&checker, end, sizeof(end));
+    sig_MidiParserChecker_check(&checker, &noteOn);
+    sig_MidiParserChecker_check(&checker, &sysexEnd);
 
     TEST_ASSERT_EQUAL_INT(sig_MidiParserChecker_Violation_MESSAGE_SIZE,
         checker.firstViolation);
@@ -194,9 +159,16 @@ void test_sig_MidiParserChecker_acceptsParsedStream(void) {
         0xF0, 0x01, 0x02, 0x03, 0x04, 0x05, 0xF8, 0x06, 0xF7,
         0xF0, 0x07, 0x90, 0x3C, 0x40, 0xF6, 0xF2, 0x10, 0x20, 0xF0, 0x08
     };
+    const uint8_t* cursor = bytes;
+    struct sig_MidiEvent event;
 
-    sig_MidiParser_feedBytes(&parser, bytes, sizeof(bytes));
-    sig_MidiParser_reset(&parser);
+    while (sig_MidiParser_nextEvent(&parser, &cursor, bytes + sizeof(bytes), 0,
+        &event)) {
+        sig_MidiParserChecker_check(&checker, &event);
+    }
+    if (sig_MidiParser_reset(&parser, &event)) {
+        sig_MidiParserChecker_check(&checker, &event);
+    }
 
     TEST_ASSERT_EQUAL_INT(sig_MidiParserChecker_Violation_NONE,
         checker.firstViolation);
@@ -253,12 +225,10 @@ void test_sig_MidiParserChecker_rejectsSysexEndDataByteAboveSevenBits(void) {
 int main(void) {
     UNITY_BEGIN();
 
-    RUN_TEST(test_sig_MidiParserChecker_forwardsEventsToNextCallbacks);
     RUN_TEST(test_sig_MidiParserChecker_rejectsMessageWithoutStatusByte);
     RUN_TEST(test_sig_MidiParserChecker_rejectsMessageWithWrongSize);
     RUN_TEST(test_sig_MidiParserChecker_rejectsRealtimeMessageLongerThanOneByte);
     RUN_TEST(test_sig_MidiParserChecker_rejectsDataByteAboveSevenBits);
-    RUN_TEST(test_sig_MidiParserChecker_rejectsMessageOutsideParser);
     RUN_TEST(test_sig_MidiParserChecker_rejectsSysexChunkOfWrongSize);
     RUN_TEST(test_sig_MidiParserChecker_rejectsSysexChunkOutsideMessage);
     RUN_TEST(test_sig_MidiParserChecker_rejectsSysexEndOutsideMessage);
@@ -266,7 +236,7 @@ int main(void) {
     RUN_TEST(test_sig_MidiParserChecker_rejectsSysexChunkOutsideBuffer);
     RUN_TEST(test_sig_MidiParserChecker_rejectsSysexEndOutsideBuffer);
     RUN_TEST(test_sig_MidiParserChecker_rejectsSysexMessageThatDoesNotEnd);
-    RUN_TEST(test_sig_MidiParserChecker_recordsFirstViolationFromCallbacks);
+    RUN_TEST(test_sig_MidiParserChecker_recordsFirstViolation);
     RUN_TEST(test_sig_MidiParserChecker_acceptsParsedStream);
     RUN_TEST(test_sig_MidiParserChecker_rejectsMessageInsideSysex);
     RUN_TEST(test_sig_MidiParserChecker_rejectsMessageWithInvalidStatus);

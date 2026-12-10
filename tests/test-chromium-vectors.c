@@ -87,10 +87,13 @@ static const uint8_t reservedMessage1WithDataBytes[] = {
 #define FEED_ARRAY(array) vectorTest_feed((array), sizeof(array))
 
 #define ASSERT_MESSAGE_IS(index, array) vectorTest_assertEvent((index), \
-    VectorEventKind_MESSAGE, (array), sizeof(array))
+    sig_MidiEventType_MESSAGE, (array), sizeof(array))
 
 #define ASSERT_SYSEX_END_IS(index, array) vectorTest_assertEvent((index), \
-    VectorEventKind_SYSEX_END, (array), sizeof(array))
+    sig_MidiEventType_SYSEX_END, (array), sizeof(array))
+
+#define ASSERT_SYSEX_CUT_OFF_IS(index, array) vectorTest_assertEvent((index), \
+    sig_MidiEventType_SYSEX_CUT_OFF, (array), sizeof(array))
 
 void setUp(void) {
     vectorTest_init(VECTOR_SYSEX_BUFFER_SIZE);
@@ -203,7 +206,7 @@ void test_ChromiumMidiMessageQueue_reconstructBrokenSysExMessage(void) {
 
     FEED_ARRAY(partialNoteOn1st);
     ASSERT_NUM_EVENTS(1);
-    ASSERT_SYSEX_END_IS(0, gmOnWithoutEnd);
+    ASSERT_SYSEX_CUT_OFF_IS(0, gmOnWithoutEnd);
 
     FEED_ARRAY(partialGMOn3rd);
     ASSERT_NUM_EVENTS(1);
@@ -252,7 +255,7 @@ void test_ChromiumMidiMessageQueue_oneByteMessageInjectedInSysExMessage(void) {
 
     FEED_ARRAY(tuneRequest);
     ASSERT_NUM_EVENTS(2);
-    ASSERT_SYSEX_END_IS(0, gmOnWithoutEnd);
+    ASSERT_SYSEX_CUT_OFF_IS(0, gmOnWithoutEnd);
     ASSERT_MESSAGE_IS(1, tuneRequest);
 
     FEED_ARRAY(partialGMOn3rd);
@@ -345,9 +348,9 @@ void test_ChromiumMidiMessageQueue_reservedMessageInjectedInSysExMessage(void) {
     FEED_ARRAY(partialGMOn3rd);
     ASSERT_NUM_EVENTS(3);
 
-    ASSERT_SYSEX_END_IS(0, gmOnWithoutEnd);
-    ASSERT_SYSEX_END_IS(1, gmOnWithoutEnd);
-    ASSERT_SYSEX_END_IS(2, gmOnWithoutEnd);
+    ASSERT_SYSEX_CUT_OFF_IS(0, gmOnWithoutEnd);
+    ASSERT_SYSEX_CUT_OFF_IS(1, gmOnWithoutEnd);
+    ASSERT_SYSEX_CUT_OFF_IS(2, gmOnWithoutEnd);
 }
 
 void test_ChromiumMessageUtil_getMessageLength(void) {

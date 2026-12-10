@@ -1,6 +1,7 @@
 // Copyright 2026 Lichen Community Systems Worker Cooperative Canada
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include <string.h> // memcpy
 #include "signaletic-midi-parser-test-support.h"
 
 static bool liesWithin(const uint8_t* data, size_t size, const void* start,
@@ -49,47 +50,33 @@ static void recordViolation(struct sig_MidiParserChecker* self,
     }
 }
 
-static void checkAndForwardMessage(void* context, const uint8_t* message,
-    size_t size) {
-    struct sig_MidiParserChecker* checker =
-        (struct sig_MidiParserChecker*) context;
-    recordViolation(checker,
-        sig_MidiParserChecker_checkMessage(checker, message, size));
-    checker->next->onMessage(checker->nextContext, message, size);
-}
-
-static void checkAndForwardSysexChunk(void* context, const uint8_t* sysexData,
-    size_t size) {
-    struct sig_MidiParserChecker* checker =
-        (struct sig_MidiParserChecker*) context;
-    recordViolation(checker,
-        sig_MidiParserChecker_checkSysexChunk(checker, sysexData, size));
-    checker->next->onSysexChunk(checker->nextContext, sysexData, size);
-}
-
-static void checkAndForwardSysexEnd(void* context, const uint8_t* sysexData,
-    size_t size) {
-    struct sig_MidiParserChecker* checker =
-        (struct sig_MidiParserChecker*) context;
-    recordViolation(checker,
-        sig_MidiParserChecker_checkSysexEnd(checker, sysexData, size));
-    checker->next->onSysexEnd(checker->nextContext, sysexData, size);
-}
-
-const struct sig_MidiParser_Callbacks sig_MidiParserChecker_callbacks = {
-    checkAndForwardMessage,
-    checkAndForwardSysexChunk,
-    checkAndForwardSysexEnd
-};
-
 void sig_MidiParserChecker_init(struct sig_MidiParserChecker* self,
-    const struct sig_MidiParser* parser,
-    const struct sig_MidiParser_Callbacks* next, void* nextContext) {
-    self->next = next;
-    self->nextContext = nextContext;
+    const struct sig_MidiParser* parser) {
     self->parser = parser;
     self->isInSysex = false;
     self->firstViolation = sig_MidiParserChecker_Violation_NONE;
+}
+
+static enum sig_MidiParserChecker_Violation checkEvent(
+    struct sig_MidiParserChecker* self, const struct sig_MidiEvent* event) {
+    switch (event->type) {
+        case sig_MidiEventType_MESSAGE:
+            return sig_MidiParserChecker_checkMessage(self,
+                event->message.bytes, event->message.size);
+        case sig_MidiEventType_SYSEX_CHUNK:
+            return sig_MidiParserChecker_checkSysexChunk(self,
+                event->sysexData, event->sysexSize);
+        default:
+            return sig_MidiParserChecker_checkSysexEnd(self,
+                event->sysexData, event->sysexSize);
+    }
+}
+
+enum sig_MidiParserChecker_Violation sig_MidiParserChecker_check(
+    struct sig_MidiParserChecker* self, const struct sig_MidiEvent* event) {
+    enum sig_MidiParserChecker_Violation violation = checkEvent(self, event);
+    recordViolation(self, violation);
+    return violation;
 }
 
 enum sig_MidiParserChecker_Violation sig_MidiParserChecker_checkMessage(
@@ -115,10 +102,6 @@ enum sig_MidiParserChecker_Violation sig_MidiParserChecker_checkMessage(
 
     if (self->isInSysex && !isRealtime(message[0])) {
         return sig_MidiParserChecker_Violation_MESSAGE_INSIDE_SYSEX;
-    }
-
-    if (!liesWithin(message, size, self->parser, sizeof(*self->parser))) {
-        return sig_MidiParserChecker_Violation_DATA_OUTSIDE_PARSER;
     }
 
     return sig_MidiParserChecker_Violation_NONE;
@@ -184,6 +167,60 @@ enum sig_MidiParserChecker_Violation sig_MidiParserChecker_checkFinished(
     return sig_MidiParserChecker_Violation_NONE;
 }
 
+static void forwardMessage(void* context, struct sig_MidiMessage message,
+    uint32_t firstByteTime) {
+    struct sig_MidiEventForwarder* forwarder =
+        (struct sig_MidiEventForwarder*) context;
+    struct sig_MidiEvent event = {0};
+    event.type = sig_MidiEventType_MESSAGE;
+    event.message = message;
+    event.firstByteTime = firstByteTime;
+    forwarder->onEvent(forwarder->context, &event);
+}
+
+static enum sig_MidiEventType sysexEventType(enum sig_MidiSysexState state) {
+    switch (state) {
+        case sig_MidiSysexState_IN_PROGRESS:
+            return sig_MidiEventType_SYSEX_CHUNK;
+        case sig_MidiSysexState_ENDED:
+            return sig_MidiEventType_SYSEX_END;
+        default:
+            return sig_MidiEventType_SYSEX_CUT_OFF;
+    }
+}
+
+static void forwardSysex(void* context, const uint8_t* sysexData,
+    size_t size, enum sig_MidiSysexState state, uint32_t firstByteTime) {
+    struct sig_MidiEventForwarder* forwarder =
+        (struct sig_MidiEventForwarder*) context;
+    struct sig_MidiEvent event = {0};
+    event.type = sysexEventType(state);
+    event.sysexData = sysexData;
+    event.sysexSize = size;
+    event.firstByteTime = firstByteTime;
+    forwarder->onEvent(forwarder->context, &event);
+}
+
+const struct sig_MidiCallbackParser_Callbacks
+    sig_MidiEventForwarder_callbacks = {forwardMessage, forwardSysex};
+
+void sig_MidiEventForwarder_init(struct sig_MidiEventForwarder* self,
+    sig_MidiTestSupport_EventCallback onEvent, void* context) {
+    self->onEvent = onEvent;
+    self->context = context;
+}
+
+const uint8_t* sig_MidiTestSupport_eventBytes(
+    const struct sig_MidiEvent* event) {
+    return event->type == sig_MidiEventType_MESSAGE ?
+        event->message.bytes : event->sysexData;
+}
+
+size_t sig_MidiTestSupport_eventSize(const struct sig_MidiEvent* event) {
+    return event->type == sig_MidiEventType_MESSAGE ?
+        event->message.size : event->sysexSize;
+}
+
 static size_t channelMessageSize(uint8_t status) {
     switch (status & 0xF0) {
         case sig_MIDI_STATUS_PROGRAM_CHANGE:
@@ -216,10 +253,28 @@ static size_t messageSizeForStatus(uint8_t status) {
     }
 }
 
+static void passMessageBytes(struct sig_MidiReferenceModel* self,
+    const uint8_t* bytes, size_t size) {
+    struct sig_MidiEvent event = {0};
+    event.type = sig_MidiEventType_MESSAGE;
+    memcpy(event.message.bytes, bytes, size);
+    event.message.size = (uint8_t) size;
+    self->onEvent(self->context, &event);
+}
+
+static void passSysex(struct sig_MidiReferenceModel* self,
+    enum sig_MidiEventType type, size_t size) {
+    struct sig_MidiEvent event = {0};
+    event.type = type;
+    event.sysexData = self->sysexBuffer;
+    event.sysexSize = size;
+    self->onEvent(self->context, &event);
+}
+
 static void passMessage(struct sig_MidiReferenceModel* self) {
     size_t size = self->messageSize;
     self->messageSize = 0;
-    self->callbacks->onMessage(self->context, self->message, size);
+    passMessageBytes(self, self->message, size);
 }
 
 static void appendSysexByte(struct sig_MidiReferenceModel* self,
@@ -229,15 +284,16 @@ static void appendSysexByte(struct sig_MidiReferenceModel* self,
     if (self->sysexSize == self->sysexBufferSize) {
         size_t size = self->sysexSize;
         self->sysexSize = 0;
-        self->callbacks->onSysexChunk(self->context, self->sysexBuffer, size);
+        passSysex(self, sig_MidiEventType_SYSEX_CHUNK, size);
     }
 }
 
-static void endSysex(struct sig_MidiReferenceModel* self) {
+static void endSysex(struct sig_MidiReferenceModel* self,
+    enum sig_MidiEventType type) {
     size_t size = self->sysexSize;
     self->sysexSize = 0;
     self->isInSysex = false;
-    self->callbacks->onSysexEnd(self->context, self->sysexBuffer, size);
+    passSysex(self, type, size);
 }
 
 static void startSysex(struct sig_MidiReferenceModel* self) {
@@ -251,7 +307,7 @@ static void feedSysexByte(struct sig_MidiReferenceModel* self, uint8_t byte) {
     if (byte == sig_MIDI_STATUS_SYSEX_END) {
         self->sysexBuffer[self->sysexSize] = byte;
         self->sysexSize++;
-        endSysex(self);
+        endSysex(self, sig_MidiEventType_SYSEX_END);
         return;
     }
 
@@ -260,8 +316,8 @@ static void feedSysexByte(struct sig_MidiReferenceModel* self, uint8_t byte) {
 
 void sig_MidiReferenceModel_init(struct sig_MidiReferenceModel* self,
     uint8_t* sysexBuffer, size_t sysexBufferSize,
-    const struct sig_MidiParser_Callbacks* callbacks, void* context) {
-    self->callbacks = callbacks;
+    sig_MidiTestSupport_EventCallback onEvent, void* context) {
+    self->onEvent = onEvent;
     self->context = context;
     self->sysexBuffer = sysexBuffer;
     self->sysexBufferSize = sysexBufferSize;
@@ -279,8 +335,7 @@ static void passRealtimeByte(struct sig_MidiReferenceModel* self,
         self->messageSize = 0;
     }
 
-    self->realtimeByte = byte;
-    self->callbacks->onMessage(self->context, &self->realtimeByte, 1);
+    passMessageBytes(self, &byte, 1);
 }
 
 static void feedStatusByte(struct sig_MidiReferenceModel* self,
@@ -331,7 +386,7 @@ void sig_MidiReferenceModel_feedByte(struct sig_MidiReferenceModel* self,
             return;
         }
 
-        endSysex(self);
+        endSysex(self, sig_MidiEventType_SYSEX_CUT_OFF);
         sig_MidiReferenceModel_feedByte(self, byte);
         return;
     }
@@ -349,6 +404,6 @@ void sig_MidiReferenceModel_reset(struct sig_MidiReferenceModel* self) {
     self->runningStatus = 0;
     self->messageSize = 0;
     if (self->isInSysex) {
-        endSysex(self);
+        endSysex(self, sig_MidiEventType_SYSEX_CUT_OFF);
     }
 }

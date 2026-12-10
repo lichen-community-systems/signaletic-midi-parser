@@ -13,14 +13,8 @@
 #define MAX_EVENTS 16
 #define MAX_EVENT_SIZE 16
 
-enum EventKind {
-    EventKind_MESSAGE,
-    EventKind_SYSEX_CHUNK,
-    EventKind_SYSEX_END
-};
-
 struct Event {
-    enum EventKind kind;
+    enum sig_MidiEventType type;
     uint8_t bytes[MAX_EVENT_SIZE];
     size_t size;
 };
@@ -35,69 +29,43 @@ struct PendingBytes {
     size_t size;
 };
 
-struct sig_MidiParser parser;
+struct sig_MidiCallbackParser parser;
 struct sig_MidiParserChecker checker;
 uint8_t* sysexBuffer = NULL;
 struct Recorder recorder;
-struct sig_MidiParser_Callbacks recordingCallbacks;
 struct PendingBytes pending;
+struct sig_MidiEventForwarder forwarder;
 
-static void record(void* context, enum EventKind kind, const uint8_t* bytes,
-    size_t size) {
+static void recordEvent(void* context, const struct sig_MidiEvent* event) {
     struct Recorder* self = (struct Recorder*) context;
+    size_t size = sig_MidiTestSupport_eventSize(event);
     TEST_ASSERT_LESS_THAN_size_t(MAX_EVENTS, self->numEvents);
     TEST_ASSERT_LESS_OR_EQUAL_size_t(MAX_EVENT_SIZE, size);
 
-    struct Event* event = &self->events[self->numEvents];
-    event->kind = kind;
-    memcpy(event->bytes, bytes, size);
-    event->size = size;
+    sig_MidiParserChecker_check(&checker, event);
+    struct Event* recorded = &self->events[self->numEvents];
+    recorded->type = event->type;
+    memcpy(recorded->bytes, sig_MidiTestSupport_eventBytes(event), size);
+    recorded->size = size;
     self->numEvents++;
-}
-
-static void recordMessage(void* context,
-    const uint8_t* message, size_t size) {
-    record(context, EventKind_MESSAGE, message, size);
-}
-
-static void recordSysexChunk(void* context,
-    const uint8_t* sysexData, size_t size) {
-    record(context, EventKind_SYSEX_CHUNK, sysexData, size);
-}
-
-static void recordSysexEnd(void* context,
-    const uint8_t* sysexData, size_t size) {
-    record(context, EventKind_SYSEX_END, sysexData, size);
 }
 
 static void feedPendingBytes(void) {
     size_t size = pending.size;
     pending.size = 0;
-    sig_MidiParser_feedBytes(&parser, pending.bytes, size);
+    sig_MidiCallbackParser_feedBytes(&parser, pending.bytes, size, 0);
 }
 
-static void recordMessageThenFeed(void* context,
-    const uint8_t* message, size_t size) {
-    recordMessage(context, message, size);
+static void recordEventThenFeed(void* context,
+    const struct sig_MidiEvent* event) {
+    recordEvent(context, event);
     feedPendingBytes();
 }
 
-static void recordSysexChunkThenFeed(void* context,
-    const uint8_t* sysexData, size_t size) {
-    recordSysexChunk(context, sysexData, size);
-    feedPendingBytes();
-}
-
-static void recordSysexEndThenFeed(void* context,
-    const uint8_t* sysexData, size_t size) {
-    recordSysexEnd(context, sysexData, size);
-    feedPendingBytes();
-}
-
-static void recordMessageThenReset(void* context,
-    const uint8_t* message, size_t size) {
-    recordMessage(context, message, size);
-    sig_MidiParser_reset(&parser);
+static void recordEventThenReset(void* context,
+    const struct sig_MidiEvent* event) {
+    recordEvent(context, event);
+    sig_MidiCallbackParser_reset(&parser);
 }
 
 static void allocateSysexBuffer(size_t size) {
@@ -106,50 +74,44 @@ static void allocateSysexBuffer(size_t size) {
     TEST_ASSERT_NOT_NULL(sysexBuffer);
 }
 
-static void initParserWith(sig_MidiParser_MessageCallback onMessage,
-    sig_MidiParser_SysexChunkCallback onSysexChunk,
-    sig_MidiParser_SysexEndCallback onSysexEnd,
+static void initParserWith(sig_MidiTestSupport_EventCallback onEvent,
     size_t sysexBufferSize) {
     memset(&recorder, 0, sizeof(recorder));
     pending.size = 0;
     allocateSysexBuffer(sysexBufferSize);
-    recordingCallbacks = (struct sig_MidiParser_Callbacks) {
-        onMessage, onSysexChunk, onSysexEnd
-    };
-    sig_MidiParserChecker_init(&checker, &parser, &recordingCallbacks,
-        &recorder);
-    enum sig_MidiParser_Status status = sig_MidiParser_init(&parser,
-        sysexBuffer, sysexBufferSize, &sig_MidiParserChecker_callbacks,
-        &checker);
+    sig_MidiParserChecker_init(&checker, &parser.parser);
+    sig_MidiEventForwarder_init(&forwarder, onEvent, &recorder);
+    enum sig_MidiParser_Status status = sig_MidiCallbackParser_init(&parser,
+        sysexBuffer, sysexBufferSize, sig_MidiEventForwarder_callbacks,
+        &forwarder);
     TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_SUCCESS, status);
 }
 
 static void initParser(size_t sysexBufferSize) {
-    initParserWith(recordMessage, recordSysexChunk, recordSysexEnd,
-        sysexBufferSize);
+    initParserWith(recordEvent, sysexBufferSize);
 }
 
-static void assertEvent(size_t index, enum EventKind kind,
+static void assertEvent(size_t index, enum sig_MidiEventType type,
     const uint8_t* bytes, size_t size) {
     TEST_ASSERT_LESS_THAN_size_t(recorder.numEvents, index);
 
     struct Event* event = &recorder.events[index];
-    TEST_ASSERT_EQUAL_INT(kind, event->kind);
+    TEST_ASSERT_EQUAL_INT(type, event->type);
     TEST_ASSERT_EQUAL_size_t(size, event->size);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(bytes, event->bytes, size);
 }
 
-static void assertEmptyEvent(size_t index, enum EventKind kind) {
+static void assertEmptyEvent(size_t index, enum sig_MidiEventType type) {
     TEST_ASSERT_LESS_THAN_size_t(recorder.numEvents, index);
 
     struct Event* event = &recorder.events[index];
-    TEST_ASSERT_EQUAL_INT(kind, event->kind);
+    TEST_ASSERT_EQUAL_INT(type, event->type);
     TEST_ASSERT_EQUAL_size_t(0, event->size);
 }
 
 #define FEED(...) do { \
     const uint8_t bytes[] = {__VA_ARGS__}; \
-    sig_MidiParser_feedBytes(&parser, bytes, sizeof(bytes)); \
+    sig_MidiCallbackParser_feedBytes(&parser, bytes, sizeof(bytes), 0); \
 } while (0)
 
 #define FEED_FROM_NEXT_CALLBACK(...) do { \
@@ -158,9 +120,9 @@ static void assertEmptyEvent(size_t index, enum EventKind kind) {
     pending.size = sizeof(bytes); \
 } while (0)
 
-#define ASSERT_EVENT(index, kind, ...) do { \
+#define ASSERT_EVENT(index, type, ...) do { \
     uint8_t expected[] = {__VA_ARGS__}; \
-    assertEvent((index), (kind), expected, sizeof(expected)); \
+    assertEvent((index), (type), expected, sizeof(expected)); \
 } while (0)
 
 void setUp(void) {
@@ -168,7 +130,7 @@ void setUp(void) {
 }
 
 void tearDown(void) {
-    sig_MidiParser_reset(&parser);
+    sig_MidiCallbackParser_reset(&parser);
     enum sig_MidiParserChecker_Violation firstViolation = checker.firstViolation;
     enum sig_MidiParserChecker_Violation finishedViolation =
         sig_MidiParserChecker_checkFinished(&checker);
@@ -180,270 +142,268 @@ void tearDown(void) {
         finishedViolation);
 }
 
-void test_sig_MidiParser_noteOn(void) {
+void test_sig_MidiCallbackParser_noteOn(void) {
     FEED(0x90, 0x3C, 0x40);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
 }
 
-void test_sig_MidiParser_runningStatus(void) {
+void test_sig_MidiCallbackParser_runningStatus(void) {
     FEED(0x90, 0x3C, 0x40, 0x3E, 0x41);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0x90, 0x3E, 0x41);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0x90, 0x3E, 0x41);
 }
 
-void test_sig_MidiParser_runningStatusTwoByteMessages(void) {
+void test_sig_MidiCallbackParser_runningStatusTwoByteMessages(void) {
     FEED(0xC3, 0x01, 0x02);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xC3, 0x01);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0xC3, 0x02);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xC3, 0x01);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0xC3, 0x02);
 }
 
-void test_sig_MidiParser_realtimeWithinMessage(void) {
+void test_sig_MidiCallbackParser_realtimeWithinMessage(void) {
     FEED(0x90, 0x3C, 0xF8, 0x40, 0x3E, 0xFA, 0x41);
 
     TEST_ASSERT_EQUAL_size_t(4, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xF8);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
-    ASSERT_EVENT(2, EventKind_MESSAGE, 0xFA);
-    ASSERT_EVENT(3, EventKind_MESSAGE, 0x90, 0x3E, 0x41);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xF8);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(2, sig_MidiEventType_MESSAGE, 0xFA);
+    ASSERT_EVENT(3, sig_MidiEventType_MESSAGE, 0x90, 0x3E, 0x41);
 }
 
-void test_sig_MidiParser_tuneRequestCancelsRunningStatus(void) {
+void test_sig_MidiCallbackParser_tuneRequestCancelsRunningStatus(void) {
     FEED(0x90, 0x3C, 0x40, 0xF6, 0x3E, 0x41);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0xF6);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0xF6);
 }
 
-void test_sig_MidiParser_sysexCancelsRunningStatus(void) {
+void test_sig_MidiCallbackParser_sysexCancelsRunningStatus(void) {
     FEED(0x90, 0x3C, 0x40, 0xF0, 0x7E, 0xF7, 0x3E, 0x41);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
-    ASSERT_EVENT(1, EventKind_SYSEX_END, 0xF0, 0x7E, 0xF7);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_END, 0xF0, 0x7E, 0xF7);
 }
 
-void test_sig_MidiParser_sysexDiscardsPartialMessage(void) {
+void test_sig_MidiCallbackParser_sysexDiscardsPartialMessage(void) {
     FEED(0x90, 0x3C, 0xF0, 0x01, 0xF7, 0x40);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_END, 0xF0, 0x01, 0xF7);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_END, 0xF0, 0x01, 0xF7);
 }
 
-void test_sig_MidiParser_orphanDataBytesIgnored(void) {
+void test_sig_MidiCallbackParser_orphanDataBytesIgnored(void) {
     FEED(0x3C, 0x40, 0x90, 0x3C, 0x40);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
 }
 
-void test_sig_MidiParser_sysexChunks(void) {
+void test_sig_MidiCallbackParser_sysexChunks(void) {
     FEED(0xF0, 0x01, 0x02, 0x03, 0x04, 0x05, 0xF7);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_CHUNK, 0xF0, 0x01, 0x02, 0x03);
-    ASSERT_EVENT(1, EventKind_SYSEX_END, 0x04, 0x05, 0xF7);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CHUNK, 0xF0, 0x01, 0x02, 0x03);
+    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_END, 0x04, 0x05, 0xF7);
 }
 
-void test_sig_MidiParser_sysexEndOfExclusiveAloneInFinalChunk(void) {
+void test_sig_MidiCallbackParser_sysexEndOfExclusiveAloneInFinalChunk(void) {
     FEED(0xF0, 0x01, 0x02, 0x03, 0xF7);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_CHUNK, 0xF0, 0x01, 0x02, 0x03);
-    ASSERT_EVENT(1, EventKind_SYSEX_END, 0xF7);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CHUNK, 0xF0, 0x01, 0x02, 0x03);
+    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_END, 0xF7);
 }
 
-void test_sig_MidiParser_sysexBufferOfOneByte(void) {
+void test_sig_MidiCallbackParser_sysexBufferOfOneByte(void) {
     initParser(1);
 
     FEED(0xF0, 0x01, 0xF7);
 
     TEST_ASSERT_EQUAL_size_t(3, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_CHUNK, 0xF0);
-    ASSERT_EVENT(1, EventKind_SYSEX_CHUNK, 0x01);
-    ASSERT_EVENT(2, EventKind_SYSEX_END, 0xF7);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CHUNK, 0xF0);
+    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_CHUNK, 0x01);
+    ASSERT_EVENT(2, sig_MidiEventType_SYSEX_END, 0xF7);
 }
 
-void test_sig_MidiParser_realtimeWithinSysex(void) {
+void test_sig_MidiCallbackParser_realtimeWithinSysex(void) {
     FEED(0xF0, 0x01, 0xF8, 0x02, 0xF7);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xF8);
-    ASSERT_EVENT(1, EventKind_SYSEX_END, 0xF0, 0x01, 0x02, 0xF7);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xF8);
+    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_END, 0xF0, 0x01, 0x02, 0xF7);
 }
 
-void test_sig_MidiParser_realtimeAcrossSysexChunks(void) {
+void test_sig_MidiCallbackParser_realtimeAcrossSysexChunks(void) {
     FEED(0xF0, 0x01, 0x02, 0xF8, 0x03, 0x04, 0xFE, 0x05, 0x06, 0x07, 0xF8,
         0xF7);
 
     TEST_ASSERT_EQUAL_size_t(6, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xF8);
-    ASSERT_EVENT(1, EventKind_SYSEX_CHUNK, 0xF0, 0x01, 0x02, 0x03);
-    ASSERT_EVENT(2, EventKind_MESSAGE, 0xFE);
-    ASSERT_EVENT(3, EventKind_SYSEX_CHUNK, 0x04, 0x05, 0x06, 0x07);
-    ASSERT_EVENT(4, EventKind_MESSAGE, 0xF8);
-    ASSERT_EVENT(5, EventKind_SYSEX_END, 0xF7);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xF8);
+    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_CHUNK, 0xF0, 0x01, 0x02, 0x03);
+    ASSERT_EVENT(2, sig_MidiEventType_MESSAGE, 0xFE);
+    ASSERT_EVENT(3, sig_MidiEventType_SYSEX_CHUNK, 0x04, 0x05, 0x06, 0x07);
+    ASSERT_EVENT(4, sig_MidiEventType_MESSAGE, 0xF8);
+    ASSERT_EVENT(5, sig_MidiEventType_SYSEX_END, 0xF7);
 }
 
-void test_sig_MidiParser_undefinedRealtimeWithinSysex(void) {
+void test_sig_MidiCallbackParser_undefinedRealtimeWithinSysex(void) {
     FEED(0xF0, 0x01, 0xF9, 0x02, 0xFD, 0xF7);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_END, 0xF0, 0x01, 0x02, 0xF7);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_END, 0xF0, 0x01, 0x02, 0xF7);
 }
 
-void test_sig_MidiParser_systemResetWithinSysex(void) {
+void test_sig_MidiCallbackParser_systemResetWithinSysex(void) {
     FEED(0xF0, 0x01, 0xFF, 0x02, 0xF7);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xFF);
-    ASSERT_EVENT(1, EventKind_SYSEX_END, 0xF0, 0x01, 0x02, 0xF7);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xFF);
+    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_END, 0xF0, 0x01, 0x02, 0xF7);
 }
 
-void test_sig_MidiParser_systemResetClearsRunningStatus(void) {
+void test_sig_MidiCallbackParser_systemResetClearsRunningStatus(void) {
     FEED(0x90, 0x3C, 0x40, 0xFF, 0x3D, 0x41);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0xFF);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0xFF);
 }
 
-void test_sig_MidiParser_systemResetDiscardsPartialMessage(void) {
+void test_sig_MidiCallbackParser_systemResetDiscardsPartialMessage(void) {
     FEED(0x90, 0x3C, 0xFF, 0x40);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xFF);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xFF);
 }
 
-void test_sig_MidiParser_statusByteEndsSysex(void) {
+void test_sig_MidiCallbackParser_statusByteEndsSysex(void) {
     FEED(0xF0, 0x01, 0x02, 0x90, 0x3C, 0x40);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_END, 0xF0, 0x01, 0x02);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CUT_OFF, 0xF0, 0x01, 0x02);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
 }
 
-void test_sig_MidiParser_mtcQuarterFrame(void) {
+void test_sig_MidiCallbackParser_mtcQuarterFrame(void) {
     FEED(0xF1, 0x35);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xF1, 0x35);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xF1, 0x35);
 }
 
-void test_sig_MidiParser_songPositionPointer(void) {
+void test_sig_MidiCallbackParser_songPositionPointer(void) {
     FEED(0xF2, 0x10, 0x20);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xF2, 0x10, 0x20);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xF2, 0x10, 0x20);
 }
 
-void test_sig_MidiParser_songSelectCancelsRunningStatus(void) {
+void test_sig_MidiCallbackParser_songSelectCancelsRunningStatus(void) {
     FEED(0xC0, 0x05, 0xF3, 0x07, 0x08);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xC0, 0x05);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0xF3, 0x07);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xC0, 0x05);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0xF3, 0x07);
 }
 
-void test_sig_MidiParser_systemCommonIsNotRunningStatus(void) {
+void test_sig_MidiCallbackParser_systemCommonIsNotRunningStatus(void) {
     FEED(0xF2, 0x10, 0x20, 0x11, 0x21);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xF2, 0x10, 0x20);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xF2, 0x10, 0x20);
 }
 
-void test_sig_MidiParser_messageCallbackCanFeedParser(void) {
-    initParserWith(recordMessageThenFeed, recordSysexChunk, recordSysexEnd,
-        SYSEX_BUFFER_SIZE);
+void test_sig_MidiCallbackParser_messageCallbackCanFeedParser(void) {
+    initParserWith(recordEventThenFeed, SYSEX_BUFFER_SIZE);
     FEED_FROM_NEXT_CALLBACK(0xB0, 0x07);
 
     FEED(0x90, 0x3C, 0x40, 0x64);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0xB0, 0x07, 0x64);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0xB0, 0x07, 0x64);
 }
 
-void test_sig_MidiParser_tuneRequestCallbackCanFeedParser(void) {
-    initParserWith(recordMessageThenFeed, recordSysexChunk, recordSysexEnd,
-        SYSEX_BUFFER_SIZE);
+void test_sig_MidiCallbackParser_tuneRequestCallbackCanFeedParser(void) {
+    initParserWith(recordEventThenFeed, SYSEX_BUFFER_SIZE);
     FEED_FROM_NEXT_CALLBACK(0x90, 0x3C);
 
     FEED(0xF6, 0x40);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xF6);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xF6);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
 }
 
-void test_sig_MidiParser_sysexChunkCallbackCanFeedParser(void) {
-    initParserWith(recordMessage, recordSysexChunkThenFeed, recordSysexEnd, 2);
+void test_sig_MidiCallbackParser_sysexChunkCallbackCanFeedParser(void) {
+    initParserWith(recordEventThenFeed, 2);
     FEED_FROM_NEXT_CALLBACK(0x7F);
 
     FEED(0xF0, 0x01, 0x02, 0xF7);
 
     TEST_ASSERT_EQUAL_size_t(3, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_CHUNK, 0xF0, 0x01);
-    ASSERT_EVENT(1, EventKind_SYSEX_CHUNK, 0x7F, 0x02);
-    ASSERT_EVENT(2, EventKind_SYSEX_END, 0xF7);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CHUNK, 0xF0, 0x01);
+    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_CHUNK, 0x7F, 0x02);
+    ASSERT_EVENT(2, sig_MidiEventType_SYSEX_END, 0xF7);
 }
 
-void test_sig_MidiParser_statusByteAfterFullSysexChunk(void) {
+void test_sig_MidiCallbackParser_statusByteAfterFullSysexChunk(void) {
     FEED(0xF0, 0x01, 0x02, 0x03, 0x90, 0x3C, 0x40);
 
     TEST_ASSERT_EQUAL_size_t(3, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_CHUNK, 0xF0, 0x01, 0x02, 0x03);
-    assertEmptyEvent(1, EventKind_SYSEX_END);
-    ASSERT_EVENT(2, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CHUNK, 0xF0, 0x01, 0x02, 0x03);
+    assertEmptyEvent(1, sig_MidiEventType_SYSEX_CUT_OFF);
+    ASSERT_EVENT(2, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
 }
 
-void test_sig_MidiParser_undefinedStatusBytesIgnored(void) {
+void test_sig_MidiCallbackParser_undefinedStatusBytesIgnored(void) {
     FEED(0xF4, 0xF5, 0xF9, 0xFD);
 
     TEST_ASSERT_EQUAL_size_t(0, recorder.numEvents);
 }
 
-void test_sig_MidiParser_undefinedRealtimeWithinMessage(void) {
+void test_sig_MidiCallbackParser_undefinedRealtimeWithinMessage(void) {
     FEED(0x90, 0x3C, 0xF9, 0x40, 0xFD, 0x3E, 0x41);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0x90, 0x3E, 0x41);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0x90, 0x3E, 0x41);
 }
 
-void test_sig_MidiParser_undefinedSystemCommonCancelsRunningStatus(void) {
+void test_sig_MidiCallbackParser_undefinedSystemCommonCancelsRunningStatus(void) {
     FEED(0x90, 0x3C, 0x40, 0xF4, 0x3E, 0x41);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
 }
 
-void test_sig_MidiParser_strayEndOfExclusiveCancelsRunningStatus(void) {
+void test_sig_MidiCallbackParser_strayEndOfExclusiveCancelsRunningStatus(void) {
     FEED(0x90, 0x3C, 0x40, 0xF7, 0x3E, 0x41);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
 }
 
-void test_sig_MidiParser_resetEndsSysex(void) {
+void test_sig_MidiCallbackParser_resetEndsSysex(void) {
     FEED(0xF0, 0x01, 0x02, 0x03, 0x04, 0x05);
 
-    sig_MidiParser_reset(&parser);
+    sig_MidiCallbackParser_reset(&parser);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_CHUNK, 0xF0, 0x01, 0x02, 0x03);
-    ASSERT_EVENT(1, EventKind_SYSEX_END, 0x04, 0x05);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CHUNK, 0xF0, 0x01, 0x02, 0x03);
+    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_CUT_OFF, 0x04, 0x05);
 }
 
-void test_sig_MidiParser_initRejectsNullSysexBuffer(void) {
-    enum sig_MidiParser_Status status = sig_MidiParser_init(&parser,
-        NULL, SYSEX_BUFFER_SIZE, &recordingCallbacks, &recorder);
+void test_sig_MidiCallbackParser_initRejectsNullSysexBuffer(void) {
+    enum sig_MidiParser_Status status = sig_MidiCallbackParser_init(&parser,
+        NULL, SYSEX_BUFFER_SIZE, sig_MidiEventForwarder_callbacks, &forwarder);
 
     TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_NULL_BUFFER, status);
 }
@@ -494,224 +454,336 @@ void test_sig_MidiParser_undefinedRealtimeStatusesHaveNoDataBytes(void) {
     TEST_ASSERT_EQUAL_UINT8(0, sig_MidiParser_messageDataSize(0xFD));
 }
 
-void test_sig_MidiParser_channelMessageSizes(void) {
+void test_sig_MidiCallbackParser_channelMessageSizes(void) {
     FEED(0x80, 0x3C, 0x40, 0xA0, 0x3C, 0x10, 0xD0, 0x11, 0xE0, 0x00, 0x40);
 
     TEST_ASSERT_EQUAL_size_t(4, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x80, 0x3C, 0x40);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0xA0, 0x3C, 0x10);
-    ASSERT_EVENT(2, EventKind_MESSAGE, 0xD0, 0x11);
-    ASSERT_EVENT(3, EventKind_MESSAGE, 0xE0, 0x00, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x80, 0x3C, 0x40);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0xA0, 0x3C, 0x10);
+    ASSERT_EVENT(2, sig_MidiEventType_MESSAGE, 0xD0, 0x11);
+    ASSERT_EVENT(3, sig_MidiEventType_MESSAGE, 0xE0, 0x00, 0x40);
 }
 
-void test_sig_MidiParser_statusByteDiscardsPartialMessage(void) {
+void test_sig_MidiCallbackParser_statusByteDiscardsPartialMessage(void) {
     FEED(0x90, 0x3C, 0x80, 0x3C, 0x40);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x80, 0x3C, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x80, 0x3C, 0x40);
 }
 
-void test_sig_MidiParser_realtimeWithinSystemCommon(void) {
+void test_sig_MidiCallbackParser_realtimeWithinSystemCommon(void) {
     FEED(0xF2, 0x10, 0xF8, 0x20);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0xF8);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0xF2, 0x10, 0x20);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0xF8);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0xF2, 0x10, 0x20);
 }
 
-void test_sig_MidiParser_sysexStartEndsSysex(void) {
+void test_sig_MidiCallbackParser_sysexStartEndsSysex(void) {
     FEED(0xF0, 0x01, 0xF0, 0x02, 0xF7);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_END, 0xF0, 0x01);
-    ASSERT_EVENT(1, EventKind_SYSEX_END, 0xF0, 0x02, 0xF7);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CUT_OFF, 0xF0, 0x01);
+    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_END, 0xF0, 0x02, 0xF7);
 }
 
-void test_sig_MidiParser_tuneRequestEndsSysex(void) {
+void test_sig_MidiCallbackParser_tuneRequestEndsSysex(void) {
     FEED(0xF0, 0x01, 0xF6);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_END, 0xF0, 0x01);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0xF6);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CUT_OFF, 0xF0, 0x01);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0xF6);
 }
 
-void test_sig_MidiParser_undefinedSystemCommonEndsSysex(void) {
+void test_sig_MidiCallbackParser_undefinedSystemCommonEndsSysex(void) {
     FEED(0xF0, 0x01, 0xF4, 0xF0, 0x02, 0xF5);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_END, 0xF0, 0x01);
-    ASSERT_EVENT(1, EventKind_SYSEX_END, 0xF0, 0x02);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CUT_OFF, 0xF0, 0x01);
+    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_CUT_OFF, 0xF0, 0x02);
 }
 
-void test_sig_MidiParser_resetClearsRunningStatus(void) {
+void test_sig_MidiCallbackParser_resetClearsRunningStatus(void) {
     FEED(0x90, 0x3C, 0x40);
 
-    sig_MidiParser_reset(&parser);
+    sig_MidiCallbackParser_reset(&parser);
     FEED(0x3E, 0x41);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
 }
 
-void test_sig_MidiParser_resetDiscardsPartialMessage(void) {
+void test_sig_MidiCallbackParser_resetDiscardsPartialMessage(void) {
     FEED(0x90, 0x3C);
 
-    sig_MidiParser_reset(&parser);
+    sig_MidiCallbackParser_reset(&parser);
     FEED(0x40);
 
     TEST_ASSERT_EQUAL_size_t(0, recorder.numEvents);
 }
 
-void test_sig_MidiParser_sysexEndCallbackCanFeedParser(void) {
-    initParserWith(recordMessage, recordSysexChunk, recordSysexEndThenFeed,
-        SYSEX_BUFFER_SIZE);
+void test_sig_MidiCallbackParser_sysexEndCallbackCanFeedParser(void) {
+    initParserWith(recordEventThenFeed, SYSEX_BUFFER_SIZE);
     FEED_FROM_NEXT_CALLBACK(0x90, 0x3C);
 
     FEED(0xF0, 0x01, 0xF7, 0x40);
 
     TEST_ASSERT_EQUAL_size_t(2, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_SYSEX_END, 0xF0, 0x01, 0xF7);
-    ASSERT_EVENT(1, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_END, 0xF0, 0x01, 0xF7);
+    ASSERT_EVENT(1, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
 }
 
-void test_sig_MidiParser_callbackCanResetParser(void) {
-    initParserWith(recordMessageThenReset, recordSysexChunk, recordSysexEnd,
-        SYSEX_BUFFER_SIZE);
+void test_sig_MidiCallbackParser_callbackCanResetParser(void) {
+    initParserWith(recordEventThenReset, SYSEX_BUFFER_SIZE);
 
     FEED(0x90, 0x3C, 0x40, 0x3E, 0x41);
 
     TEST_ASSERT_EQUAL_size_t(1, recorder.numEvents);
-    ASSERT_EVENT(0, EventKind_MESSAGE, 0x90, 0x3C, 0x40);
+    ASSERT_EVENT(0, sig_MidiEventType_MESSAGE, 0x90, 0x3C, 0x40);
 }
 
-void test_sig_MidiParser_initRejectsEmptySysexBuffer(void) {
-    enum sig_MidiParser_Status status = sig_MidiParser_init(&parser,
-        sysexBuffer, 0, &recordingCallbacks, &recorder);
+void test_sig_MidiCallbackParser_initRejectsEmptySysexBuffer(void) {
+    enum sig_MidiParser_Status status = sig_MidiCallbackParser_init(&parser,
+        sysexBuffer, 0, sig_MidiEventForwarder_callbacks, &forwarder);
 
     TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_BUFFER_TOO_SMALL, status);
 }
 
-void test_sig_MidiParser_initRejectsNullCallback(void) {
-    struct sig_MidiParser_Callbacks incompleteCallbacks[] = {
-        {NULL, recordSysexChunk, recordSysexEnd},
-        {recordMessage, NULL, recordSysexEnd},
-        {recordMessage, recordSysexChunk, NULL}
-    };
+void test_sig_MidiCallbackParser_initRejectsNullMessageCallback(void) {
+    struct sig_MidiCallbackParser_Callbacks callbacks =
+        sig_MidiEventForwarder_callbacks;
+    callbacks.onMessage = NULL;
 
-    for (size_t i = 0; i < sizeof(incompleteCallbacks) /
-        sizeof(incompleteCallbacks[0]); i++) {
-        enum sig_MidiParser_Status status = sig_MidiParser_init(&parser,
-            sysexBuffer, SYSEX_BUFFER_SIZE, &incompleteCallbacks[i],
-            &recorder);
-        TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_NULL_CALLBACK, status);
-    }
+    enum sig_MidiParser_Status status = sig_MidiCallbackParser_init(&parser,
+        sysexBuffer, SYSEX_BUFFER_SIZE, callbacks, &forwarder);
+
+    TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_NULL_CALLBACK, status);
 }
 
-void test_sig_MidiParser_initAcceptsNullCallbacks(void) {
-    enum sig_MidiParser_Status status = sig_MidiParser_init(&parser,
-        sysexBuffer, SYSEX_BUFFER_SIZE, NULL, NULL);
+void test_sig_MidiCallbackParser_initRejectsNullSysexCallback(void) {
+    struct sig_MidiCallbackParser_Callbacks callbacks =
+        sig_MidiEventForwarder_callbacks;
+    callbacks.onSysex = NULL;
 
-    FEED(0x90, 0x3C, 0x40, 0xF8, 0xF0, 0x01, 0x02, 0x03, 0x04, 0xF7);
+    enum sig_MidiParser_Status status = sig_MidiCallbackParser_init(&parser,
+        sysexBuffer, SYSEX_BUFFER_SIZE, callbacks, &forwarder);
 
-    TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_SUCCESS, status);
+    TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_NULL_CALLBACK, status);
 }
 
-static void* messageContext;
-static void* sysexChunkContext;
-static void* sysexEndContext;
+static void* contexts[MAX_EVENTS];
+static size_t numContexts;
 
-static void recordMessageContext(void* context, const uint8_t* message,
-    size_t size) {
+static void recordContext(void* context) {
+    TEST_ASSERT_LESS_THAN_size_t(MAX_EVENTS, numContexts);
+    contexts[numContexts] = context;
+    numContexts++;
+}
+
+static void recordMessageContext(void* context,
+    struct sig_MidiMessage message, uint32_t firstByteTime) {
     (void) message;
-    (void) size;
-    messageContext = context;
+    (void) firstByteTime;
+    recordContext(context);
 }
 
-static void recordSysexChunkContext(void* context, const uint8_t* sysexData,
-    size_t size) {
+static void recordSysexContext(void* context, const uint8_t* sysexData,
+    size_t size, enum sig_MidiSysexState state, uint32_t firstByteTime) {
     (void) sysexData;
     (void) size;
-    sysexChunkContext = context;
+    (void) state;
+    (void) firstByteTime;
+    recordContext(context);
 }
 
-static void recordSysexEndContext(void* context, const uint8_t* sysexData,
-    size_t size) {
-    (void) sysexData;
-    (void) size;
-    sysexEndContext = context;
-}
-
-void test_sig_MidiParser_passesItsContextToEachCallback(void) {
-    static const struct sig_MidiParser_Callbacks callbacks = {
-        recordMessageContext, recordSysexChunkContext, recordSysexEndContext
+void test_sig_MidiCallbackParser_passesItsContextToEachCallback(void) {
+    static const struct sig_MidiCallbackParser_Callbacks callbacks = {
+        recordMessageContext, recordSysexContext
     };
     uint8_t context = 0;
-    enum sig_MidiParser_Status status = sig_MidiParser_init(&parser,
-        sysexBuffer, SYSEX_BUFFER_SIZE, &callbacks, &context);
+    numContexts = 0;
+    enum sig_MidiParser_Status status = sig_MidiCallbackParser_init(&parser,
+        sysexBuffer, SYSEX_BUFFER_SIZE, callbacks, &context);
 
     FEED(0x90, 0x3C, 0x40, 0xF0, 0x01, 0x02, 0x03, 0x04, 0xF7);
 
     TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_SUCCESS, status);
-    TEST_ASSERT_EQUAL_PTR(&context, messageContext);
-    TEST_ASSERT_EQUAL_PTR(&context, sysexChunkContext);
-    TEST_ASSERT_EQUAL_PTR(&context, sysexEndContext);
+    TEST_ASSERT_EQUAL_size_t(3, numContexts);
+    for (size_t i = 0; i < numContexts; i++) {
+        TEST_ASSERT_EQUAL_PTR(&context, contexts[i]);
+    }
+}
+
+static enum sig_MidiSysexState sysexStates[MAX_EVENTS];
+static size_t sysexSizes[MAX_EVENTS];
+static size_t numSysexCalls;
+
+static void recordSysexState(void* context, const uint8_t* sysexData,
+    size_t size, enum sig_MidiSysexState state, uint32_t firstByteTime) {
+    (void) context;
+    (void) sysexData;
+    (void) firstByteTime;
+    TEST_ASSERT_LESS_THAN_size_t(MAX_EVENTS, numSysexCalls);
+    sysexStates[numSysexCalls] = state;
+    sysexSizes[numSysexCalls] = size;
+    numSysexCalls++;
+}
+
+void test_sig_MidiCallbackParser_passesEachSysexState(void) {
+    static const struct sig_MidiCallbackParser_Callbacks callbacks = {
+        sig_MidiCallbackParser_ignoreMessage, recordSysexState
+    };
+    numSysexCalls = 0;
+    enum sig_MidiParser_Status status = sig_MidiCallbackParser_init(&parser,
+        sysexBuffer, SYSEX_BUFFER_SIZE, callbacks, NULL);
+
+    FEED(0xF0, 0x01, 0x02, 0x03, 0x04, 0xF7, 0xF0, 0x05, 0xF6);
+
+    TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_SUCCESS, status);
+    TEST_ASSERT_EQUAL_size_t(3, numSysexCalls);
+    TEST_ASSERT_EQUAL_INT(sig_MidiSysexState_IN_PROGRESS, sysexStates[0]);
+    TEST_ASSERT_EQUAL_size_t(4, sysexSizes[0]);
+    TEST_ASSERT_EQUAL_INT(sig_MidiSysexState_ENDED, sysexStates[1]);
+    TEST_ASSERT_EQUAL_size_t(2, sysexSizes[1]);
+    TEST_ASSERT_EQUAL_INT(sig_MidiSysexState_CUT_OFF, sysexStates[2]);
+    TEST_ASSERT_EQUAL_size_t(2, sysexSizes[2]);
+}
+
+static uint32_t messageTime;
+static uint32_t sysexTime;
+
+static void recordMessageTime(void* context, struct sig_MidiMessage message,
+    uint32_t firstByteTime) {
+    (void) context;
+    (void) message;
+    messageTime = firstByteTime;
+}
+
+static void recordSysexTime(void* context, const uint8_t* sysexData,
+    size_t size, enum sig_MidiSysexState state, uint32_t firstByteTime) {
+    (void) context;
+    (void) sysexData;
+    (void) size;
+    (void) state;
+    sysexTime = firstByteTime;
+}
+
+void test_sig_MidiCallbackParser_passesFirstByteTimes(void) {
+    static const struct sig_MidiCallbackParser_Callbacks callbacks = {
+        recordMessageTime, recordSysexTime
+    };
+    const uint8_t first[] = {0x90};
+    const uint8_t second[] = {0x3C, 0x40, 0xF0, 0x01};
+    const uint8_t third[] = {0xF7};
+    enum sig_MidiParser_Status status = sig_MidiCallbackParser_init(&parser,
+        sysexBuffer, SYSEX_BUFFER_SIZE, callbacks, NULL);
+
+    sig_MidiCallbackParser_feedBytes(&parser, first, sizeof(first), 10);
+    sig_MidiCallbackParser_feedBytes(&parser, second, sizeof(second), 20);
+    sig_MidiCallbackParser_feedBytes(&parser, third, sizeof(third), 30);
+
+    TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_SUCCESS, status);
+    TEST_ASSERT_EQUAL_UINT32(10, messageTime);
+    TEST_ASSERT_EQUAL_UINT32(20, sysexTime);
+}
+
+static size_t numMessages;
+
+static void countMessage(void* context, struct sig_MidiMessage message,
+    uint32_t firstByteTime) {
+    (void) context;
+    (void) message;
+    (void) firstByteTime;
+    numMessages++;
+}
+
+void test_sig_MidiCallbackParser_ignoreSysexLeavesOnlyMessages(void) {
+    static const struct sig_MidiCallbackParser_Callbacks callbacks = {
+        countMessage, sig_MidiCallbackParser_ignoreSysex
+    };
+    numMessages = 0;
+    enum sig_MidiParser_Status status = sig_MidiCallbackParser_init(&parser,
+        sysexBuffer, SYSEX_BUFFER_SIZE, callbacks, NULL);
+
+    FEED(0xF0, 0x01, 0x02, 0x03, 0x04, 0xF7, 0x90, 0x3C, 0x40);
+
+    TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_SUCCESS, status);
+    TEST_ASSERT_EQUAL_size_t(1, numMessages);
+}
+
+void test_sig_MidiCallbackParser_ignoreMessageLeavesOnlySysex(void) {
+    static const struct sig_MidiCallbackParser_Callbacks callbacks = {
+        sig_MidiCallbackParser_ignoreMessage, recordSysexState
+    };
+    numSysexCalls = 0;
+    enum sig_MidiParser_Status status = sig_MidiCallbackParser_init(&parser,
+        sysexBuffer, SYSEX_BUFFER_SIZE, callbacks, NULL);
+
+    FEED(0x90, 0x3C, 0x40, 0xF0, 0x01, 0x02, 0x03, 0x04, 0xF7);
+
+    TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_SUCCESS, status);
+    TEST_ASSERT_EQUAL_size_t(2, numSysexCalls);
 }
 
 int main(void) {
     UNITY_BEGIN();
 
-    RUN_TEST(test_sig_MidiParser_noteOn);
-    RUN_TEST(test_sig_MidiParser_runningStatus);
-    RUN_TEST(test_sig_MidiParser_runningStatusTwoByteMessages);
-    RUN_TEST(test_sig_MidiParser_realtimeWithinMessage);
-    RUN_TEST(test_sig_MidiParser_tuneRequestCancelsRunningStatus);
-    RUN_TEST(test_sig_MidiParser_sysexCancelsRunningStatus);
-    RUN_TEST(test_sig_MidiParser_sysexDiscardsPartialMessage);
-    RUN_TEST(test_sig_MidiParser_orphanDataBytesIgnored);
-    RUN_TEST(test_sig_MidiParser_sysexChunks);
-    RUN_TEST(test_sig_MidiParser_sysexEndOfExclusiveAloneInFinalChunk);
-    RUN_TEST(test_sig_MidiParser_sysexBufferOfOneByte);
-    RUN_TEST(test_sig_MidiParser_realtimeWithinSysex);
-    RUN_TEST(test_sig_MidiParser_realtimeAcrossSysexChunks);
-    RUN_TEST(test_sig_MidiParser_undefinedRealtimeWithinSysex);
-    RUN_TEST(test_sig_MidiParser_systemResetWithinSysex);
-    RUN_TEST(test_sig_MidiParser_systemResetClearsRunningStatus);
-    RUN_TEST(test_sig_MidiParser_systemResetDiscardsPartialMessage);
-    RUN_TEST(test_sig_MidiParser_statusByteEndsSysex);
-    RUN_TEST(test_sig_MidiParser_mtcQuarterFrame);
-    RUN_TEST(test_sig_MidiParser_songPositionPointer);
-    RUN_TEST(test_sig_MidiParser_songSelectCancelsRunningStatus);
-    RUN_TEST(test_sig_MidiParser_systemCommonIsNotRunningStatus);
-    RUN_TEST(test_sig_MidiParser_messageCallbackCanFeedParser);
-    RUN_TEST(test_sig_MidiParser_tuneRequestCallbackCanFeedParser);
-    RUN_TEST(test_sig_MidiParser_sysexChunkCallbackCanFeedParser);
-    RUN_TEST(test_sig_MidiParser_statusByteAfterFullSysexChunk);
-    RUN_TEST(test_sig_MidiParser_undefinedStatusBytesIgnored);
-    RUN_TEST(test_sig_MidiParser_undefinedRealtimeWithinMessage);
-    RUN_TEST(test_sig_MidiParser_undefinedSystemCommonCancelsRunningStatus);
-    RUN_TEST(test_sig_MidiParser_strayEndOfExclusiveCancelsRunningStatus);
-    RUN_TEST(test_sig_MidiParser_resetEndsSysex);
-    RUN_TEST(test_sig_MidiParser_initRejectsNullSysexBuffer);
+    RUN_TEST(test_sig_MidiCallbackParser_noteOn);
+    RUN_TEST(test_sig_MidiCallbackParser_runningStatus);
+    RUN_TEST(test_sig_MidiCallbackParser_runningStatusTwoByteMessages);
+    RUN_TEST(test_sig_MidiCallbackParser_realtimeWithinMessage);
+    RUN_TEST(test_sig_MidiCallbackParser_tuneRequestCancelsRunningStatus);
+    RUN_TEST(test_sig_MidiCallbackParser_sysexCancelsRunningStatus);
+    RUN_TEST(test_sig_MidiCallbackParser_sysexDiscardsPartialMessage);
+    RUN_TEST(test_sig_MidiCallbackParser_orphanDataBytesIgnored);
+    RUN_TEST(test_sig_MidiCallbackParser_sysexChunks);
+    RUN_TEST(test_sig_MidiCallbackParser_sysexEndOfExclusiveAloneInFinalChunk);
+    RUN_TEST(test_sig_MidiCallbackParser_sysexBufferOfOneByte);
+    RUN_TEST(test_sig_MidiCallbackParser_realtimeWithinSysex);
+    RUN_TEST(test_sig_MidiCallbackParser_realtimeAcrossSysexChunks);
+    RUN_TEST(test_sig_MidiCallbackParser_undefinedRealtimeWithinSysex);
+    RUN_TEST(test_sig_MidiCallbackParser_systemResetWithinSysex);
+    RUN_TEST(test_sig_MidiCallbackParser_systemResetClearsRunningStatus);
+    RUN_TEST(test_sig_MidiCallbackParser_systemResetDiscardsPartialMessage);
+    RUN_TEST(test_sig_MidiCallbackParser_statusByteEndsSysex);
+    RUN_TEST(test_sig_MidiCallbackParser_mtcQuarterFrame);
+    RUN_TEST(test_sig_MidiCallbackParser_songPositionPointer);
+    RUN_TEST(test_sig_MidiCallbackParser_songSelectCancelsRunningStatus);
+    RUN_TEST(test_sig_MidiCallbackParser_systemCommonIsNotRunningStatus);
+    RUN_TEST(test_sig_MidiCallbackParser_messageCallbackCanFeedParser);
+    RUN_TEST(test_sig_MidiCallbackParser_tuneRequestCallbackCanFeedParser);
+    RUN_TEST(test_sig_MidiCallbackParser_sysexChunkCallbackCanFeedParser);
+    RUN_TEST(test_sig_MidiCallbackParser_statusByteAfterFullSysexChunk);
+    RUN_TEST(test_sig_MidiCallbackParser_undefinedStatusBytesIgnored);
+    RUN_TEST(test_sig_MidiCallbackParser_undefinedRealtimeWithinMessage);
+    RUN_TEST(test_sig_MidiCallbackParser_undefinedSystemCommonCancelsRunningStatus);
+    RUN_TEST(test_sig_MidiCallbackParser_strayEndOfExclusiveCancelsRunningStatus);
+    RUN_TEST(test_sig_MidiCallbackParser_resetEndsSysex);
+    RUN_TEST(test_sig_MidiCallbackParser_initRejectsNullSysexBuffer);
     RUN_TEST(test_sig_MidiParser_isNoteOn);
     RUN_TEST(test_sig_MidiParser_isNoteOnRequiresThreeBytes);
     RUN_TEST(test_sig_MidiParser_isNoteOff);
     RUN_TEST(test_sig_MidiParser_isNoteOffRequiresThreeBytes);
     RUN_TEST(test_sig_MidiParser_isNoteOffRejectsOtherMessages);
     RUN_TEST(test_sig_MidiParser_undefinedRealtimeStatusesHaveNoDataBytes);
-    RUN_TEST(test_sig_MidiParser_channelMessageSizes);
-    RUN_TEST(test_sig_MidiParser_statusByteDiscardsPartialMessage);
-    RUN_TEST(test_sig_MidiParser_realtimeWithinSystemCommon);
-    RUN_TEST(test_sig_MidiParser_sysexStartEndsSysex);
-    RUN_TEST(test_sig_MidiParser_tuneRequestEndsSysex);
-    RUN_TEST(test_sig_MidiParser_undefinedSystemCommonEndsSysex);
-    RUN_TEST(test_sig_MidiParser_resetClearsRunningStatus);
-    RUN_TEST(test_sig_MidiParser_resetDiscardsPartialMessage);
-    RUN_TEST(test_sig_MidiParser_sysexEndCallbackCanFeedParser);
-    RUN_TEST(test_sig_MidiParser_callbackCanResetParser);
-    RUN_TEST(test_sig_MidiParser_initRejectsEmptySysexBuffer);
-    RUN_TEST(test_sig_MidiParser_initAcceptsNullCallbacks);
-    RUN_TEST(test_sig_MidiParser_initRejectsNullCallback);
-    RUN_TEST(test_sig_MidiParser_passesItsContextToEachCallback);
+    RUN_TEST(test_sig_MidiCallbackParser_channelMessageSizes);
+    RUN_TEST(test_sig_MidiCallbackParser_statusByteDiscardsPartialMessage);
+    RUN_TEST(test_sig_MidiCallbackParser_realtimeWithinSystemCommon);
+    RUN_TEST(test_sig_MidiCallbackParser_sysexStartEndsSysex);
+    RUN_TEST(test_sig_MidiCallbackParser_tuneRequestEndsSysex);
+    RUN_TEST(test_sig_MidiCallbackParser_undefinedSystemCommonEndsSysex);
+    RUN_TEST(test_sig_MidiCallbackParser_resetClearsRunningStatus);
+    RUN_TEST(test_sig_MidiCallbackParser_resetDiscardsPartialMessage);
+    RUN_TEST(test_sig_MidiCallbackParser_sysexEndCallbackCanFeedParser);
+    RUN_TEST(test_sig_MidiCallbackParser_callbackCanResetParser);
+    RUN_TEST(test_sig_MidiCallbackParser_initRejectsEmptySysexBuffer);
+    RUN_TEST(test_sig_MidiCallbackParser_initRejectsNullMessageCallback);
+    RUN_TEST(test_sig_MidiCallbackParser_initRejectsNullSysexCallback);
+    RUN_TEST(test_sig_MidiCallbackParser_passesItsContextToEachCallback);
+    RUN_TEST(test_sig_MidiCallbackParser_passesEachSysexState);
+    RUN_TEST(test_sig_MidiCallbackParser_passesFirstByteTimes);
+    RUN_TEST(test_sig_MidiCallbackParser_ignoreSysexLeavesOnlyMessages);
+    RUN_TEST(test_sig_MidiCallbackParser_ignoreMessageLeavesOnlySysex);
 
     return UNITY_END();
 }

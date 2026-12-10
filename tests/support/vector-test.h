@@ -16,20 +16,13 @@
 #define VECTOR_MAX_EVENTS 128
 #define VECTOR_MAX_EVENT_SIZE 16
 
-enum VectorEventKind {
-    VectorEventKind_MESSAGE,
-    VectorEventKind_SYSEX_CHUNK,
-    VectorEventKind_SYSEX_END
-};
-
 struct VectorEvent {
-    enum VectorEventKind kind;
+    enum sig_MidiEventType type;
     uint8_t bytes[VECTOR_MAX_EVENT_SIZE];
     size_t size;
 };
 
 struct VectorRecorder {
-    struct sig_MidiParser_Callbacks callbacks;
     struct VectorEvent events[VECTOR_MAX_EVENTS];
     size_t numEvents;
 };
@@ -37,7 +30,8 @@ struct VectorRecorder {
 struct VectorTest {
     uint8_t* parserBuffer;
     uint8_t* modelBuffer;
-    struct sig_MidiParser parser;
+    struct sig_MidiCallbackParser parser;
+    struct sig_MidiEventForwarder forwarder;
     struct sig_MidiParserChecker checker;
     struct sig_MidiReferenceModel model;
     struct VectorRecorder parserEvents;
@@ -46,35 +40,24 @@ struct VectorTest {
 
 static struct VectorTest vectorTest;
 
-static inline void vectorTest_record(void* context, enum VectorEventKind kind,
-    const uint8_t* bytes, size_t size) {
+static inline void vectorTest_record(void* context,
+    const struct sig_MidiEvent* event) {
     struct VectorRecorder* recorder = (struct VectorRecorder*) context;
+    size_t size = sig_MidiTestSupport_eventSize(event);
     TEST_ASSERT_LESS_THAN_size_t(VECTOR_MAX_EVENTS, recorder->numEvents);
     TEST_ASSERT_LESS_OR_EQUAL_size_t(VECTOR_MAX_EVENT_SIZE, size);
 
-    struct VectorEvent* event = &recorder->events[recorder->numEvents];
-    event->kind = kind;
-    memcpy(event->bytes, bytes, size);
-    event->size = size;
+    struct VectorEvent* recorded = &recorder->events[recorder->numEvents];
+    recorded->type = event->type;
+    memcpy(recorded->bytes, sig_MidiTestSupport_eventBytes(event), size);
+    recorded->size = size;
     recorder->numEvents++;
 }
 
-static inline void vectorTest_recordMessage(
-    void* context, const uint8_t* message,
-    size_t size) {
-    vectorTest_record(context, VectorEventKind_MESSAGE, message, size);
-}
-
-static inline void vectorTest_recordSysexChunk(
-    void* context, const uint8_t* sysexData,
-    size_t size) {
-    vectorTest_record(context, VectorEventKind_SYSEX_CHUNK, sysexData, size);
-}
-
-static inline void vectorTest_recordSysexEnd(
-    void* context, const uint8_t* sysexData,
-    size_t size) {
-    vectorTest_record(context, VectorEventKind_SYSEX_END, sysexData, size);
+static inline void vectorTest_checkAndRecord(void* context,
+    const struct sig_MidiEvent* event) {
+    sig_MidiParserChecker_check(&vectorTest.checker, event);
+    vectorTest_record(context, event);
 }
 
 static inline void vectorTest_freeBuffers(void) {
@@ -85,9 +68,6 @@ static inline void vectorTest_freeBuffers(void) {
 }
 
 static inline void vectorTest_initRecorder(struct VectorRecorder* recorder) {
-    recorder->callbacks.onMessage = vectorTest_recordMessage;
-    recorder->callbacks.onSysexChunk = vectorTest_recordSysexChunk;
-    recorder->callbacks.onSysexEnd = vectorTest_recordSysexEnd;
     recorder->numEvents = 0;
 }
 
@@ -100,19 +80,19 @@ static inline void vectorTest_init(size_t sysexBufferSize) {
 
     vectorTest_initRecorder(&vectorTest.parserEvents);
     vectorTest_initRecorder(&vectorTest.modelEvents);
-    sig_MidiParserChecker_init(&vectorTest.checker, &vectorTest.parser,
-        &vectorTest.parserEvents.callbacks, &vectorTest.parserEvents);
-    enum sig_MidiParser_Status status = sig_MidiParser_init(&vectorTest.parser,
-        vectorTest.parserBuffer, sysexBufferSize,
-        &sig_MidiParserChecker_callbacks, &vectorTest.checker);
+    sig_MidiParserChecker_init(&vectorTest.checker, &vectorTest.parser.parser);
+    sig_MidiEventForwarder_init(&vectorTest.forwarder,
+        vectorTest_checkAndRecord, &vectorTest.parserEvents);
+    enum sig_MidiParser_Status status = sig_MidiCallbackParser_init(
+        &vectorTest.parser, vectorTest.parserBuffer, sysexBufferSize,
+        sig_MidiEventForwarder_callbacks, &vectorTest.forwarder);
     TEST_ASSERT_EQUAL_INT(sig_MidiParser_Status_SUCCESS, status);
     sig_MidiReferenceModel_init(&vectorTest.model, vectorTest.modelBuffer,
-        sysexBufferSize, &vectorTest.modelEvents.callbacks,
-        &vectorTest.modelEvents);
+        sysexBufferSize, vectorTest_record, &vectorTest.modelEvents);
 }
 
 static inline void vectorTest_feed(const uint8_t* bytes, size_t size) {
-    sig_MidiParser_feedBytes(&vectorTest.parser, bytes, size);
+    sig_MidiCallbackParser_feedBytes(&vectorTest.parser, bytes, size, 0);
     for (size_t i = 0; i < size; i++) {
         sig_MidiReferenceModel_feedByte(&vectorTest.model, bytes[i]);
     }
@@ -124,8 +104,8 @@ static inline void vectorTest_assertSameEvents(void) {
     TEST_ASSERT_EQUAL_size_t(expected->numEvents, actual->numEvents);
 
     for (size_t i = 0; i < expected->numEvents; i++) {
-        TEST_ASSERT_EQUAL_INT(expected->events[i].kind,
-            actual->events[i].kind);
+        TEST_ASSERT_EQUAL_INT(expected->events[i].type,
+            actual->events[i].type);
         TEST_ASSERT_EQUAL_size_t(expected->events[i].size,
             actual->events[i].size);
         TEST_ASSERT_EQUAL_MEMORY(expected->events[i].bytes,
@@ -134,7 +114,7 @@ static inline void vectorTest_assertSameEvents(void) {
 }
 
 static inline void vectorTest_finish(void) {
-    sig_MidiParser_reset(&vectorTest.parser);
+    sig_MidiCallbackParser_reset(&vectorTest.parser);
     sig_MidiReferenceModel_reset(&vectorTest.model);
     enum sig_MidiParserChecker_Violation firstViolation =
         vectorTest.checker.firstViolation;
@@ -149,11 +129,11 @@ static inline void vectorTest_finish(void) {
 }
 
 static inline void vectorTest_assertEvent(size_t index,
-    enum VectorEventKind kind, const uint8_t* bytes, size_t size) {
+    enum sig_MidiEventType type, const uint8_t* bytes, size_t size) {
     TEST_ASSERT_LESS_THAN_size_t(vectorTest.parserEvents.numEvents, index);
 
     const struct VectorEvent* event = &vectorTest.parserEvents.events[index];
-    TEST_ASSERT_EQUAL_INT(kind, event->kind);
+    TEST_ASSERT_EQUAL_INT(type, event->type);
     TEST_ASSERT_EQUAL_size_t(size, event->size);
     if (size > 0) {
         TEST_ASSERT_EQUAL_HEX8_ARRAY(bytes, event->bytes, size);
@@ -168,9 +148,9 @@ static inline void vectorTest_assertSysex(const uint8_t* expected,
 
     for (size_t i = 0; i < events->numEvents; i++) {
         const struct VectorEvent* event = &events->events[i];
-        enum VectorEventKind kind = i == events->numEvents - 1 ?
-            VectorEventKind_SYSEX_END : VectorEventKind_SYSEX_CHUNK;
-        TEST_ASSERT_EQUAL_INT(kind, event->kind);
+        enum sig_MidiEventType type = i == events->numEvents - 1 ?
+            sig_MidiEventType_SYSEX_END : sig_MidiEventType_SYSEX_CHUNK;
+        TEST_ASSERT_EQUAL_INT(type, event->type);
         TEST_ASSERT_LESS_OR_EQUAL_size_t(size, offset + event->size);
         TEST_ASSERT_EQUAL_MEMORY(expected + offset, event->bytes, event->size);
         offset += event->size;
@@ -187,18 +167,18 @@ static inline void vectorTest_assertSysex(const uint8_t* expected,
 #define ASSERT_NUM_EVENTS(count) \
     TEST_ASSERT_EQUAL_size_t((count), vectorTest.parserEvents.numEvents)
 
-#define ASSERT_EVENT(index, kind, ...) do { \
+#define ASSERT_EVENT(index, type, ...) do { \
     const uint8_t expected[] = {__VA_ARGS__}; \
-    vectorTest_assertEvent((index), (kind), expected, sizeof(expected)); \
+    vectorTest_assertEvent((index), (type), expected, sizeof(expected)); \
 } while (0)
 
 #define ASSERT_MESSAGE(index, ...) \
-    ASSERT_EVENT((index), VectorEventKind_MESSAGE, __VA_ARGS__)
+    ASSERT_EVENT((index), sig_MidiEventType_MESSAGE, __VA_ARGS__)
 
 #define ASSERT_SYSEX_CHUNK(index, ...) \
-    ASSERT_EVENT((index), VectorEventKind_SYSEX_CHUNK, __VA_ARGS__)
+    ASSERT_EVENT((index), sig_MidiEventType_SYSEX_CHUNK, __VA_ARGS__)
 
 #define ASSERT_SYSEX_END(index, ...) \
-    ASSERT_EVENT((index), VectorEventKind_SYSEX_END, __VA_ARGS__)
+    ASSERT_EVENT((index), sig_MidiEventType_SYSEX_END, __VA_ARGS__)
 
 #endif // VECTOR_TEST_H

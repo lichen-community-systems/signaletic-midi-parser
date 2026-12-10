@@ -16,13 +16,12 @@
 #define SYSEX_BUFFER_SIZE 64
 #define SYSEX_MESSAGE_SIZE 32
 
-enum FeedMethod {
-    FeedMethod_FEED_BYTES,
-    FeedMethod_FEED_BYTE
+enum ReadMethod {
+    ReadMethod_WHOLE_STREAM,
+    ReadMethod_ONE_BYTE_AT_A_TIME
 };
 
 struct Counter {
-    struct sig_MidiParser_Callbacks callbacks;
     uint32_t numMessages;
     uint32_t numSysexBytes;
 };
@@ -35,32 +34,33 @@ struct Expected {
 static uint8_t stream[STREAM_SIZE];
 static uint8_t sysexBuffer[SYSEX_BUFFER_SIZE];
 static struct sig_MidiParser parser;
+static struct Counter counter;
 
-static void countMessage(void* context, const uint8_t* message,
-    size_t size) {
-    (void) message;
-    (void) size;
-    ((struct Counter*) context)->numMessages++;
+static void count(const struct sig_MidiEvent* event) {
+    if (event->type == sig_MidiEventType_MESSAGE) {
+        counter.numMessages++;
+    } else {
+        counter.numSysexBytes += (uint32_t) event->sysexSize;
+    }
 }
 
-static void countSysexBytes(void* context, const uint8_t* sysexData,
-    size_t size) {
-    (void) sysexData;
-    ((struct Counter*) context)->numSysexBytes += (uint32_t) size;
+static void readEvents(const uint8_t* bytes, size_t size) {
+    const uint8_t* cursor = bytes;
+    struct sig_MidiEvent event;
+    while (sig_MidiParser_nextEvent(&parser, &cursor, bytes + size, 0,
+        &event)) {
+        count(&event);
+    }
 }
 
-static struct Counter counter = {
-    {countMessage, countSysexBytes, countSysexBytes}, 0, 0
-};
-
-static void feed(enum FeedMethod method) {
-    if (method == FeedMethod_FEED_BYTES) {
-        sig_MidiParser_feedBytes(&parser, stream, STREAM_SIZE);
+static void readStream(enum ReadMethod method) {
+    if (method == ReadMethod_WHOLE_STREAM) {
+        readEvents(stream, STREAM_SIZE);
         return;
     }
 
     for (size_t i = 0; i < STREAM_SIZE; i++) {
-        sig_MidiParser_feedByte(&parser, stream[i]);
+        readEvents(&stream[i], 1);
     }
 }
 
@@ -69,31 +69,31 @@ static void printHundredths(uint64_t value) {
     printf("%" PRIu64 ".%02" PRIu64, value / 100, value % 100);
 }
 
-static void printTimePerByte(const char* name, enum FeedMethod method,
+static void printTimePerByte(const char* name, enum ReadMethod method,
     uint64_t elapsed) {
     uint64_t numBytes = (uint64_t) STREAM_SIZE * NUM_PASSES;
     uint64_t clockHz = clock_get_hz(clk_sys);
     printf("%s, %s: ", name,
-        method == FeedMethod_FEED_BYTES ? "feedBytes()" : "feedByte()");
+        method == ReadMethod_WHOLE_STREAM ? "whole stream" :
+            "one byte at a time");
     printHundredths(elapsed * 1000 * 100 / numBytes);
     printf(" ns, ");
     printHundredths(elapsed * clockHz * 100 / 1000000 / numBytes);
     printf(" cycles per byte\n");
 }
 
-static void measure(const char* name, enum FeedMethod method,
+static void measure(const char* name, enum ReadMethod method,
     struct Expected expected) {
     TEST_ASSERT_EQUAL(sig_MidiParser_Status_SUCCESS,
-        sig_MidiParser_init(&parser, sysexBuffer, SYSEX_BUFFER_SIZE,
-            &counter.callbacks, &counter));
-    feed(method);
+        sig_MidiParser_init(&parser, sysexBuffer, SYSEX_BUFFER_SIZE));
+    readStream(method);
     counter.numMessages = 0;
     counter.numSysexBytes = 0;
 
     uint32_t interrupts = save_and_disable_interrupts();
     uint64_t start = time_us_64();
     for (uint32_t pass = 0; pass < NUM_PASSES; pass++) {
-        feed(method);
+        readStream(method);
     }
     uint64_t elapsed = time_us_64() - start;
     restore_interrupts(interrupts);
@@ -106,8 +106,8 @@ static void measure(const char* name, enum FeedMethod method,
 }
 
 static void measureBothMethods(const char* name, struct Expected expected) {
-    measure(name, FeedMethod_FEED_BYTES, expected);
-    measure(name, FeedMethod_FEED_BYTE, expected);
+    measure(name, ReadMethod_WHOLE_STREAM, expected);
+    measure(name, ReadMethod_ONE_BYTE_AT_A_TIME, expected);
 }
 
 void setUp(void) {

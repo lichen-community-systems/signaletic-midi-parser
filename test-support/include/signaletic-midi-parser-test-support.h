@@ -29,20 +29,16 @@ enum sig_MidiParserChecker_Violation {
 };
 
 struct sig_MidiParserChecker {
-    const struct sig_MidiParser_Callbacks* next;
-    void* nextContext;
     const struct sig_MidiParser* parser;
     bool isInSysex;
     enum sig_MidiParserChecker_Violation firstViolation;
 };
 
-extern const struct sig_MidiParser_Callbacks sig_MidiParserChecker_callbacks;
-
-// Pass sig_MidiParserChecker_callbacks and self to sig_MidiParser_init() for the parser passed here.
-// next must not be NULL.
 void sig_MidiParserChecker_init(struct sig_MidiParserChecker* self,
-    const struct sig_MidiParser* parser,
-    const struct sig_MidiParser_Callbacks* next, void* nextContext);
+    const struct sig_MidiParser* parser);
+
+enum sig_MidiParserChecker_Violation sig_MidiParserChecker_check(
+    struct sig_MidiParserChecker* self, const struct sig_MidiEvent* event);
 
 enum sig_MidiParserChecker_Violation sig_MidiParserChecker_checkMessage(
     const struct sig_MidiParserChecker* self,
@@ -59,13 +55,33 @@ enum sig_MidiParserChecker_Violation sig_MidiParserChecker_checkSysexEnd(
 /**
  * Completes the parser checks and reports any final violations.
  *
- * Call this after the final sig_MidiParser_reset().
+ * Call this after the parser's final reset.
  */
 enum sig_MidiParserChecker_Violation sig_MidiParserChecker_checkFinished(
     const struct sig_MidiParserChecker* self);
 
+typedef void (*sig_MidiTestSupport_EventCallback)(void* context,
+    const struct sig_MidiEvent* event);
+
+struct sig_MidiEventForwarder {
+    sig_MidiTestSupport_EventCallback onEvent;
+    void* context;
+};
+
+// Pass these callbacks to sig_MidiCallbackParser_init() with the forwarder as the context.
+extern const struct sig_MidiCallbackParser_Callbacks
+    sig_MidiEventForwarder_callbacks;
+
+void sig_MidiEventForwarder_init(struct sig_MidiEventForwarder* self,
+    sig_MidiTestSupport_EventCallback onEvent, void* context);
+
+const uint8_t* sig_MidiTestSupport_eventBytes(
+    const struct sig_MidiEvent* event);
+
+size_t sig_MidiTestSupport_eventSize(const struct sig_MidiEvent* event);
+
 struct sig_MidiReferenceModel {
-    const struct sig_MidiParser_Callbacks* callbacks;
+    sig_MidiTestSupport_EventCallback onEvent;
     void* context;
     uint8_t* sysexBuffer;
     size_t sysexBufferSize;
@@ -75,13 +91,12 @@ struct sig_MidiReferenceModel {
     size_t messageSize;
     size_t expectedMessageSize;
     uint8_t runningStatus;
-    uint8_t realtimeByte;
 };
 
-// The SysEx buffer, the callbacks, and the context must outlive the model.
+// The SysEx buffer and the context must outlive the model.
 void sig_MidiReferenceModel_init(struct sig_MidiReferenceModel* self,
     uint8_t* sysexBuffer, size_t sysexBufferSize,
-    const struct sig_MidiParser_Callbacks* callbacks, void* context);
+    sig_MidiTestSupport_EventCallback onEvent, void* context);
 
 void sig_MidiReferenceModel_feedByte(struct sig_MidiReferenceModel* self,
     uint8_t byte);

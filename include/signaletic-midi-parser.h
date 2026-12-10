@@ -23,7 +23,7 @@ enum sig_MidiParser_Status {
  * MIDI Status Byte Constants
  *
  * These constants define commonly-used MIDI status bytes.
- * Channel messages use the format: MESSAGE_TYPE | channel (0-15)
+ * Channel messages are MESSAGE_TYPE | channel (0-15).
  */
 #define sig_MIDI_STATUS_NOTE_OFF 0x80
 #define sig_MIDI_STATUS_NOTE_ON 0x90
@@ -90,117 +90,222 @@ inline bool sig_MidiParser_isNoteOn(const uint8_t* message, size_t size);
  */
 inline bool sig_MidiParser_isNoteOff(const uint8_t* message, size_t size);
 
-/**
- * @brief Message callback that is invoked when a complete,
- * non-SysEx MIDI message is parsed.
- *
- * The data passed to the callbacks is valid until the
- * callback returns or feeds bytes to the parser.
- */
-typedef void (*sig_MidiParser_MessageCallback)(
-    void* context, const uint8_t* message, size_t size);
-
-/**
- * @brief A message callback that does nothing.
- */
-void sig_MidiParser_noOpMessageCallback(
-    void* context, const uint8_t* message, size_t size);
-
-/**
- * @brief Sysex streaming callback.
- *
- * This callback will be invoked when chunks of SysEx data are received.
- *
- * @param context the context passed during parser initialization
- * @param sysexData a pointer to the SysEx data chunk
- * @param size the size of the SysEx data chunk
- */
-typedef void (*sig_MidiParser_SysexChunkCallback)(
-    void* context, const uint8_t* sysexData, size_t size);
-
-/**
- * @brief End of Sysex transmission callback.
- *
- * This callback will be invoked once per SysEx transmission with the final chunk of data,
- * after all other chunk callbacks have fired.
- *
- * If a status byte or sig_MidiParser_reset() interrupts a SysEx message,
- * the final chunk will not end with End of Exclusive (0xF7),
- * and it may be empty.
- *
- * @param context the context passed during parser initialization
- * @param sysexData a pointer to the final chunk of SysEx data
- * @param size the size of the final chunk in bytes
- */
-typedef void (*sig_MidiParser_SysexEndCallback)(
-    void* context, const uint8_t* sysexData, size_t size);
-
-/**
- * @brief A sysex chunk callback that does nothing.
- */
-void sig_MidiParser_noOpSysexCallback(
-    void* context, const uint8_t* sysexData, size_t size);
-
-/**
- * @brief A sysex end callback that does nothing.
- */
-void sig_MidiParser_noOpSysexEndCallback(
-    void* context, const uint8_t* sysexData, size_t size);
-
-struct sig_MidiParser_Callbacks {
-    sig_MidiParser_MessageCallback onMessage;
-    sig_MidiParser_SysexChunkCallback onSysexChunk;
-    sig_MidiParser_SysexEndCallback onSysexEnd;
+struct sig_MidiMessage {
+    uint8_t bytes[sig_MIDI_MAX_MESSAGE_SIZE];
+    uint8_t size;
 };
 
-/**
- * MIDI Parser reads incoming MIDI bytes and invokes callbacks
- * when complete messages have been parsed.
- *
- * Includes streaming support for System Exclusive messages.
- */
-struct sig_MidiParser {
-    const struct sig_MidiParser_Callbacks* callbacks;
-    void* context;
+enum sig_MidiEventType {
+    sig_MidiEventType_MESSAGE,
+    sig_MidiEventType_SYSEX_CHUNK,
+    sig_MidiEventType_SYSEX_END,
+    sig_MidiEventType_SYSEX_CUT_OFF
+};
 
+struct sig_MidiEvent {
+    /**
+     * @brief The type of this MIDI event.
+     */
+    enum sig_MidiEventType type;
+
+    /**
+     * @brief The MIDI message received for this event.
+     */
+    struct sig_MidiMessage message;
+
+    /**
+     * @brief A sysexMessage's data chunk.
+     *
+     * This is a pointer into the parser's internal SysEx buffer,
+     * so it is only valid until the next call to nextEvent() or
+     * until the parser is reset.
+     */
+    const uint8_t* sysexData;
+
+    /**
+     * @brief The number of bytes in sysexData.
+     *
+     * A chunk fills the SysEx buffer. The final chunk of a SysEx message
+     * can be smaller, or empty.
+     */
+    size_t sysexSize;
+
+    /**
+     * @brief The time when the event's first byte was received.
+     *
+     * For running status, a message's first byte is its first data
+     * byte. SysEx message events provide the time of their start byte (0xF0).
+     */
+    uint32_t firstByteTime;
+};
+
+struct sig_MidiParser {
     uint8_t runningStatusByte;
-    uint8_t message[sig_MIDI_MAX_MESSAGE_SIZE];
-    uint32_t msgLen;
-    uint32_t expectedDataBytes;
+    struct sig_MidiMessage message;
+    uint8_t expectedDataBytes;
+    uint32_t messageTime;
 
     bool isParsingSysex;
     uint8_t* sysexBuffer;
     size_t sysexBufferSize;
     size_t sysexWriteIdx;
+    uint32_t sysexTime;
+};
 
-    uint8_t realtimeByte;
+/**
+ * @brief Initializes a MIDI parser instance.
+ *
+ * If this function returns any status other than sig_MidiParser_Status_SUCCESS,
+ * the parser should not be used.
+ *
+ * sysexBuffer must outlive the parser.
+ *
+ * @param self the parser instance
+ * @param sysexBuffer the buffer used to store SysEx data chunks
+ * @param sysexBufferSize the size of the SysEx buffer in bytes
+ * @return a sig_MidiParser_Status value
+ */
+enum sig_MidiParser_Status sig_MidiParser_init(struct sig_MidiParser* self,
+    uint8_t* sysexBuffer, size_t sysexBufferSize);
+
+/**
+ * @brief Reads MIDI bytes into an event.
+ *
+ * Returns true when a complete MIDI event has occurred.
+ * To parse all events in the buffer, call this method repeatedly
+ * until it returns false.
+ *
+ * The cursor argument is incremented as each byte is read.
+ *
+ * If a SysEx messages was interrupted by a status byte,
+ * this function will return a sig_MidiEventType_SYSEX_CUT_OFF event.
+ * The cursor will be left on the status byte.
+ *
+ * @param self the parser instance to use
+ * @param cursor the next byte to read
+ * @param end a pointer to the position just past the last byte to read
+ * @param time the time when the bytes arrived
+ * @param event a MIDI event, which is set when a call returns true
+ * @return true if the bytes completed an event
+ */
+bool sig_MidiParser_nextEvent(struct sig_MidiParser* self,
+    const uint8_t** cursor, const uint8_t* end, uint32_t time,
+    struct sig_MidiEvent* event);
+
+/**
+ * @brief Resets the parser.
+ *
+ * @param self the parser instance to reset
+ * @param event the event that may be completed upon reset
+ */
+inline bool sig_MidiParser_reset(struct sig_MidiParser* self,
+    struct sig_MidiEvent* event);
+
+// Unsupported, non-API function.
+bool sig_MidiParser_readByte(struct sig_MidiParser* self, uint8_t byte,
+    struct sig_MidiEvent* event, uint32_t time);
+
+// Unsupported, non-API function.
+bool sig_MidiParser_shouldInterruptSysex(const struct sig_MidiParser* self,
+    uint8_t byte);
+
+// Unsupported, non-API function.
+bool sig_MidiParser_startSysexMessage(struct sig_MidiParser* self,
+    struct sig_MidiEvent* event, uint32_t time);
+
+// Unsupported, non-API function.
+bool sig_MidiParser_readSysexByte(struct sig_MidiParser* self, uint8_t byte,
+    struct sig_MidiEvent* event);
+
+// Unsupported, non-API function.
+inline void sig_MidiParser_endSysexMessage(struct sig_MidiParser* self,
+    enum sig_MidiEventType type, struct sig_MidiEvent* event);
+
+// Unsupported, non-API function.
+bool sig_MidiParser_readRealtimeByte(struct sig_MidiParser* self,
+    uint8_t byte, struct sig_MidiEvent* event, uint32_t time);
+
+// Unsupported, non-API function.
+bool sig_MidiParser_readStatusByte(struct sig_MidiParser* self, uint8_t byte,
+    struct sig_MidiEvent* event, uint32_t time);
+
+// Unsupported, non-API function.
+bool sig_MidiParser_readDataByte(struct sig_MidiParser* self, uint8_t byte,
+    struct sig_MidiEvent* event, uint32_t time);
+
+// Unsupported, non-API function.
+void sig_MidiParser_setMessageEvent(struct sig_MidiEvent* event,
+    struct sig_MidiMessage message, uint32_t time);
+
+enum sig_MidiSysexState {
+    sig_MidiSysexState_IN_PROGRESS,
+    sig_MidiSysexState_ENDED,
+    sig_MidiSysexState_CUT_OFF
+};
+
+typedef void (*sig_MidiCallbackParser_MessageCallback)(void* context,
+    struct sig_MidiMessage message, uint32_t firstByteTime);
+
+typedef void (*sig_MidiCallbackParser_SysexCallback)(void* context,
+    const uint8_t* sysexData, size_t size, enum sig_MidiSysexState state,
+    uint32_t firstByteTime);
+
+struct sig_MidiCallbackParser_Callbacks {
+    sig_MidiCallbackParser_MessageCallback onMessage;
+    sig_MidiCallbackParser_SysexCallback onSysex;
+};
+
+void sig_MidiCallbackParser_ignoreMessage(void* context,
+    struct sig_MidiMessage message, uint32_t firstByteTime);
+
+void sig_MidiCallbackParser_ignoreSysex(void* context,
+    const uint8_t* sysexData, size_t size, enum sig_MidiSysexState state,
+    uint32_t firstByteTime);
+
+/**
+ * Reads incoming MIDI bytes and invokes callbacks
+ * when complete messages have been parsed.
+ *
+ * Includes streaming support for System Exclusive messages.
+ */
+struct sig_MidiCallbackParser {
+    struct sig_MidiParser parser;
+    struct sig_MidiCallbackParser_Callbacks callbacks;
+    void* context;
 };
 
 /**
  * @brief Resets the parser's state and clears all message buffers.
  *
  * If a SysEx message is in progress, this function will send its final chunk
- * to the SysEx end callback.
+ * to the SysEx callback.
  */
-inline void sig_MidiParser_reset(struct sig_MidiParser* self);
+inline void sig_MidiCallbackParser_reset(struct sig_MidiCallbackParser* self);
 
 /**
- * @brief Initializes the MIDI parser.
+ * @brief Initializes a callback-based MIDI parser instance.
  *
- * The SysEx buffer, callbacks, and context must outlive the parser.
- * If this function does not return sig_MidiParser_Status_SUCCESS,
+ * If this function returns any other status than sig_MidiParser_Status_SUCCESS,
  * the parser should not be used.
  *
+ * The SysEx buffer and context must outlive the parser.
+ *
  * @param self the parser instance.
- * @param sysexBuffer the buffer that the parser stores SysEx data in
+ * @param sysexBuffer the buffer used to store SysEx data chunks
  * @param sysexBufferSize the size of the SysEx buffer in bytes
- * @param callbacks the callbacks to invoke when MIDI messages and SysEx data are received
+ * @param callbacks the callbacks to invoke with messages and SysEx data
  * @param context a pointer to pass to each callback
- * @return the status code
+ * @return a sig_MidiParser_Status value
  */
-enum sig_MidiParser_Status sig_MidiParser_init(struct sig_MidiParser* self,
+enum sig_MidiParser_Status sig_MidiCallbackParser_init(
+    struct sig_MidiCallbackParser* self,
     uint8_t* sysexBuffer, size_t sysexBufferSize,
-    const struct sig_MidiParser_Callbacks* callbacks, void* context);
+    struct sig_MidiCallbackParser_Callbacks callbacks, void* context);
+
+// Unsupported, non-API function.
+inline void sig_MidiCallbackParser_dispatchEvent(
+    const struct sig_MidiCallbackParser* self,
+    const struct sig_MidiEvent* event);
 
 /**
  * @brief Determines the size of a message from its status byte.
@@ -215,60 +320,17 @@ enum sig_MidiParser_Status sig_MidiParser_init(struct sig_MidiParser* self,
 inline uint8_t sig_MidiParser_messageDataSize(uint8_t status);
 
 /**
- * @brief Unsupported, non-API function.
- */
-void sig_MidiParser_startSysexMessage(
-    struct sig_MidiParser* self,
-    uint8_t byte);
-
-/**
- * @brief Unsupported, non-API function.
- */
-inline void sig_MidiParser_endSysexMessage(
-    struct sig_MidiParser* self);
-
-/**
- * @brief Unsupported, non-API function.
- */
-void sig_MidiParser_handleSysexByte(
-    struct sig_MidiParser* self, uint8_t byte);
-
-/**
- * @brief Unsupported, non-API function.
- */
-void sig_MidiParser_handleNonRealtimeStatusByte(struct sig_MidiParser* self,
-    uint8_t byte);
-
-/**
- * @brief Unsupported, non-API function.
- */
-void sig_MidiParser_handleDataByte(struct sig_MidiParser* self,
-    uint8_t byte);
-
-/**
- * @brief Unsupported, non-API function.
- */
-void sig_MidiParser_handleRealtimeByte(struct sig_MidiParser* self,
-    uint8_t byte);
-
-/**
- * @brief Feeds a midi byte to the parser.
- *
- * @param self the parser instance
- * @param byte the MIDI byte
- */
-void sig_MidiParser_feedByte(struct sig_MidiParser* self, uint8_t byte);
-
-/**
  * @brief Feeds a buffer of MIDI bytes to the parser.
  *
  * @param self the parser instance
  * @param buffer pointer to a buffer of MIDI bytes to parse
  * @param len length of the buffer in bytes
+ * @param time the time when the bytes arrived
  */
-// Not declared as inline so that the compiler can inline feedByte() and its helper functions.
-void sig_MidiParser_feedBytes(struct sig_MidiParser* self,
-    const uint8_t* buffer, size_t len);
+// Intentionally not declared inline so the compiler can
+// inline sig_MidiParser_nextEvent() and helpers.
+void sig_MidiCallbackParser_feedBytes(struct sig_MidiCallbackParser* self,
+    const uint8_t* buffer, size_t len, uint32_t time);
 
 /*******************************
  * Inline function definitions *
@@ -337,21 +399,57 @@ inline uint8_t sig_MidiParser_messageDataSize(uint8_t status) {
     }
 }
 
-inline void sig_MidiParser_endSysexMessage(
-    struct sig_MidiParser* self) {
-    size_t size = self->sysexWriteIdx;
+inline void sig_MidiParser_endSysexMessage(struct sig_MidiParser* self,
+    enum sig_MidiEventType type, struct sig_MidiEvent* event) {
+    event->type = type;
+    event->sysexData = self->sysexBuffer;
+    event->sysexSize = self->sysexWriteIdx;
+    event->firstByteTime = self->sysexTime;
     self->isParsingSysex = false;
     self->sysexWriteIdx = 0;
-    self->callbacks->onSysexEnd(self->context, self->sysexBuffer, size);
 }
 
-inline void sig_MidiParser_reset(struct sig_MidiParser* self) {
+inline bool sig_MidiParser_reset(struct sig_MidiParser* self,
+    struct sig_MidiEvent* event) {
     self->runningStatusByte = 0;
-    self->msgLen = 0;
+    self->message.size = 0;
     self->expectedDataBytes = 0;
 
-    if (self->isParsingSysex) {
-        sig_MidiParser_endSysexMessage(self);
+    if (!self->isParsingSysex) {
+        return false;
+    }
+
+    sig_MidiParser_endSysexMessage(self, sig_MidiEventType_SYSEX_CUT_OFF,
+        event);
+
+    return true;
+}
+
+inline void sig_MidiCallbackParser_dispatchEvent(
+    const struct sig_MidiCallbackParser* self,
+    const struct sig_MidiEvent* event) {
+    if (event->type == sig_MidiEventType_MESSAGE) {
+        self->callbacks.onMessage(self->context, event->message,
+            event->firstByteTime);
+
+        return;
+    }
+
+    enum sig_MidiSysexState state = sig_MidiSysexState_CUT_OFF;
+    if (event->type == sig_MidiEventType_SYSEX_CHUNK) {
+        state = sig_MidiSysexState_IN_PROGRESS;
+    } else if (event->type == sig_MidiEventType_SYSEX_END) {
+        state = sig_MidiSysexState_ENDED;
+    }
+
+    self->callbacks.onSysex(self->context, event->sysexData,
+        event->sysexSize, state, event->firstByteTime);
+}
+
+inline void sig_MidiCallbackParser_reset(struct sig_MidiCallbackParser* self) {
+    struct sig_MidiEvent event;
+    if (sig_MidiParser_reset(&self->parser, &event)) {
+        sig_MidiCallbackParser_dispatchEvent(self, &event);
     }
 }
 

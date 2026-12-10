@@ -26,14 +26,8 @@ enum FeedMode {
     FeedMode_COUNT
 };
 
-enum EventKind {
-    EventKind_MESSAGE,
-    EventKind_SYSEX_CHUNK,
-    EventKind_SYSEX_END
-};
-
 struct Event {
-    enum EventKind kind;
+    enum sig_MidiEventType type;
     size_t offset;
     size_t size;
 };
@@ -41,7 +35,6 @@ struct Event {
 typedef void (*FeedFunction)(const uint8_t* bytes, size_t size);
 
 struct Target {
-    struct sig_MidiParser_Callbacks callbacks;
     FeedFunction feed;
     struct Event events[MAX_EVENTS];
     size_t numEvents;
@@ -51,7 +44,8 @@ struct Target {
     size_t pendingSize;
 };
 
-static struct sig_MidiParser* parser;
+static struct sig_MidiCallbackParser* parser;
+static struct sig_MidiEventForwarder forwarder;
 static struct sig_MidiParserChecker checker;
 static struct sig_MidiReferenceModel model;
 static struct Target parserTarget;
@@ -74,42 +68,34 @@ static void feedPending(struct Target* target) {
     target->feed(bytes, size);
 }
 
-static void record(void* context, enum EventKind kind, const uint8_t* bytes,
-    size_t size) {
+static void recordEvent(void* context, const struct sig_MidiEvent* event) {
     struct Target* target = (struct Target*) context;
+    size_t size = sig_MidiTestSupport_eventSize(event);
     if (target->numEvents == MAX_EVENTS ||
         size > MAX_EVENT_BYTES - target->numBytes) {
         fail("Too many events", target->numEvents);
     }
 
-    struct Event* event = &target->events[target->numEvents];
-    event->kind = kind;
-    event->offset = target->numBytes;
-    event->size = size;
-    memcpy(target->bytes + target->numBytes, bytes, size);
+    struct Event* recorded = &target->events[target->numEvents];
+    recorded->type = event->type;
+    recorded->offset = target->numBytes;
+    recorded->size = size;
+    memcpy(target->bytes + target->numBytes,
+        sig_MidiTestSupport_eventBytes(event), size);
     target->numBytes += size;
     target->numEvents++;
 
     feedPending(target);
 }
 
-static void recordMessage(void* context,
-    const uint8_t* message, size_t size) {
-    record(context, EventKind_MESSAGE, message, size);
-}
-
-static void recordSysexChunk(void* context,
-    const uint8_t* sysexData, size_t size) {
-    record(context, EventKind_SYSEX_CHUNK, sysexData, size);
-}
-
-static void recordSysexEnd(void* context,
-    const uint8_t* sysexData, size_t size) {
-    record(context, EventKind_SYSEX_END, sysexData, size);
+static void checkAndRecordEvent(void* context,
+    const struct sig_MidiEvent* event) {
+    sig_MidiParserChecker_check(&checker, event);
+    recordEvent(context, event);
 }
 
 static void feedParser(const uint8_t* bytes, size_t size) {
-    sig_MidiParser_feedBytes(parser, bytes, size);
+    sig_MidiCallbackParser_feedBytes(parser, bytes, size, 0);
 }
 
 static void feedModel(const uint8_t* bytes, size_t size) {
@@ -119,9 +105,6 @@ static void feedModel(const uint8_t* bytes, size_t size) {
 }
 
 static void initTarget(struct Target* target, FeedFunction feed) {
-    target->callbacks.onMessage = recordMessage;
-    target->callbacks.onSysexChunk = recordSysexChunk;
-    target->callbacks.onSysexEnd = recordSysexEnd;
     target->feed = feed;
     target->numEvents = 0;
     target->numBytes = 0;
@@ -144,7 +127,7 @@ static void feedBothFromNextCallback(const uint8_t* bytes, size_t size) {
 }
 
 static void resetBoth(void) {
-    sig_MidiParser_reset(parser);
+    sig_MidiCallbackParser_reset(parser);
     sig_MidiReferenceModel_reset(&model);
 }
 
@@ -208,8 +191,8 @@ static void compareEvents(void) {
     for (size_t i = 0; i < numEvents; i++) {
         const struct Event* expected = &modelTarget.events[i];
         const struct Event* actual = &parserTarget.events[i];
-        if (expected->kind != actual->kind) {
-            fail("Event kinds differ", i);
+        if (expected->type != actual->type) {
+            fail("Event types differ", i);
         }
 
         if (expected->size != actual->size ||
@@ -231,7 +214,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     size_t sysexBufferSize = (size_t) data[0] % MAX_SYSEX_BUFFER_SIZE + 1;
     enum FeedMode mode = (enum FeedMode) (data[1] % FeedMode_COUNT);
-    parser = (struct sig_MidiParser*) malloc(sizeof(*parser));
+    parser = (struct sig_MidiCallbackParser*) malloc(sizeof(*parser));
     uint8_t* parserBuffer = (uint8_t*) malloc(sysexBufferSize);
     uint8_t* modelBuffer = (uint8_t*) malloc(sysexBufferSize);
     if (parser == NULL || parserBuffer == NULL || modelBuffer == NULL) {
@@ -240,12 +223,12 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     initTarget(&parserTarget, feedParser);
     initTarget(&modelTarget, feedModel);
-    sig_MidiParserChecker_init(&checker, parser, &parserTarget.callbacks,
-        &parserTarget);
-    sig_MidiParser_init(parser, parserBuffer, sysexBufferSize,
-        &sig_MidiParserChecker_callbacks, &checker);
+    sig_MidiParserChecker_init(&checker, &parser->parser);
+    sig_MidiEventForwarder_init(&forwarder, checkAndRecordEvent, &parserTarget);
+    sig_MidiCallbackParser_init(parser, parserBuffer, sysexBufferSize,
+        sig_MidiEventForwarder_callbacks, &forwarder);
     sig_MidiReferenceModel_init(&model, modelBuffer, sysexBufferSize,
-        &modelTarget.callbacks, &modelTarget);
+        recordEvent, &modelTarget);
 
     feedStream(mode, data + HEADER_SIZE, size - HEADER_SIZE);
     feedPending(&parserTarget);
