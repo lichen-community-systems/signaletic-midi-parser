@@ -75,6 +75,16 @@ extern const struct sig_MidiCallbackParser_Callbacks
 void sig_MidiEventForwarder_init(struct sig_MidiEventForwarder* self,
     sig_MidiTestSupport_EventCallback onEvent, void* context);
 
+enum sig_MidiTestEventKind {
+    sig_MidiTestEventKind_MESSAGE,
+    sig_MidiTestEventKind_SYSEX_IN_PROGRESS,
+    sig_MidiTestEventKind_SYSEX_ENDED,
+    sig_MidiTestEventKind_SYSEX_CUT_OFF
+};
+
+enum sig_MidiTestEventKind sig_MidiTestSupport_eventKind(
+    const struct sig_MidiEvent* event);
+
 const uint8_t* sig_MidiTestSupport_eventBytes(
     const struct sig_MidiEvent* event);
 

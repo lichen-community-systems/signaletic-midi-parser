@@ -7,13 +7,14 @@
 #include <string.h> // memcpy
 #include <unity.h>
 #include "signaletic-midi-parser.h"
+#include "signaletic-midi-parser-test-support.h"
 
 #define SYSEX_BUFFER_SIZE 4
 #define MAX_EVENTS 8
 #define MAX_EVENT_SIZE 8
 
 struct RecordedEvent {
-    enum sig_MidiEventType type;
+    enum sig_MidiTestEventKind kind;
     uint8_t bytes[MAX_EVENT_SIZE];
     size_t size;
     uint32_t time;
@@ -28,7 +29,7 @@ static void record(const struct sig_MidiEvent* event) {
     TEST_ASSERT_LESS_THAN_size_t(MAX_EVENTS, numEvents);
 
     struct RecordedEvent* recorded = &events[numEvents];
-    recorded->type = event->type;
+    recorded->kind = sig_MidiTestSupport_eventKind(event);
     if (event->type == sig_MidiEventType_MESSAGE) {
         recorded->size = event->message.size;
         memcpy(recorded->bytes, event->message.bytes, recorded->size);
@@ -52,12 +53,12 @@ static void readEvents(const uint8_t* bytes, size_t size, uint32_t time) {
     TEST_ASSERT_EQUAL_PTR(bytes + size, cursor);
 }
 
-static void assertEvent(size_t index, enum sig_MidiEventType type,
+static void assertEvent(size_t index, enum sig_MidiTestEventKind kind,
     const uint8_t* bytes, size_t size) {
     TEST_ASSERT_LESS_THAN_size_t(numEvents, index);
 
     const struct RecordedEvent* event = &events[index];
-    TEST_ASSERT_EQUAL_INT(type, event->type);
+    TEST_ASSERT_EQUAL_INT(kind, event->kind);
     TEST_ASSERT_EQUAL_size_t(size, event->size);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(bytes, event->bytes, size);
 }
@@ -69,13 +70,13 @@ static void assertEvent(size_t index, enum sig_MidiEventType type,
 
 #define READ(...) READ_AT(0, __VA_ARGS__)
 
-#define ASSERT_EVENT(index, type, ...) do { \
+#define ASSERT_EVENT(index, kind, ...) do { \
     const uint8_t expected[] = {__VA_ARGS__}; \
-    assertEvent((index), (type), expected, sizeof(expected)); \
+    assertEvent((index), (kind), expected, sizeof(expected)); \
 } while (0)
 
 #define ASSERT_MESSAGE(index, ...) \
-    ASSERT_EVENT((index), sig_MidiEventType_MESSAGE, __VA_ARGS__)
+    ASSERT_EVENT((index), sig_MidiTestEventKind_MESSAGE, __VA_ARGS__)
 
 #define ASSERT_TIME(index, expected) \
     TEST_ASSERT_EQUAL_UINT32((expected), events[(index)].time)
@@ -117,15 +118,15 @@ void test_sig_MidiParser_nextEventReturnsSysexChunksAndEnd(void) {
     READ(0xF0, 0x01, 0x02, 0x03, 0x04, 0x05, 0xF7);
 
     TEST_ASSERT_EQUAL_size_t(2, numEvents);
-    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CHUNK, 0xF0, 0x01, 0x02, 0x03);
-    ASSERT_EVENT(1, sig_MidiEventType_SYSEX_END, 0x04, 0x05, 0xF7);
+    ASSERT_EVENT(0, sig_MidiTestEventKind_SYSEX_IN_PROGRESS, 0xF0, 0x01, 0x02, 0x03);
+    ASSERT_EVENT(1, sig_MidiTestEventKind_SYSEX_ENDED, 0x04, 0x05, 0xF7);
 }
 
 void test_sig_MidiParser_nextEventCutsOffSysexBeforeStatusByte(void) {
     READ(0xF0, 0x01, 0x02, 0xF6);
 
     TEST_ASSERT_EQUAL_size_t(2, numEvents);
-    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CUT_OFF, 0xF0, 0x01, 0x02);
+    ASSERT_EVENT(0, sig_MidiTestEventKind_SYSEX_CUT_OFF, 0xF0, 0x01, 0x02);
     ASSERT_MESSAGE(1, 0xF6);
 }
 
@@ -139,7 +140,8 @@ void test_sig_MidiParser_nextEventLeavesCursorOnStatusByteThatCutsOffSysex(
         bytes + sizeof(bytes), 0, &event);
 
     TEST_ASSERT_TRUE(hasEvent);
-    TEST_ASSERT_EQUAL_INT(sig_MidiEventType_SYSEX_CUT_OFF, event.type);
+    TEST_ASSERT_EQUAL_INT(sig_MidiEventType_SYSEX, event.type);
+    TEST_ASSERT_EQUAL_INT(sig_MidiSysexState_CUT_OFF, event.sysexState);
     TEST_ASSERT_EQUAL_PTR(&bytes[2], cursor);
 }
 
@@ -151,7 +153,7 @@ void test_sig_MidiParser_resetCutsOffSysex(void) {
 
     TEST_ASSERT_TRUE(hasEvent);
     record(&event);
-    ASSERT_EVENT(0, sig_MidiEventType_SYSEX_CUT_OFF, 0xF0, 0x01, 0x02);
+    ASSERT_EVENT(0, sig_MidiTestEventKind_SYSEX_CUT_OFF, 0xF0, 0x01, 0x02);
 }
 
 void test_sig_MidiParser_resetOutsideSysexReturnsNoEvent(void) {
@@ -242,6 +244,28 @@ void test_sig_MidiParser_nextEventLeavesCursorAfterByteThatCompletesEvent(
     TEST_ASSERT_EQUAL_PTR(end, cursor);
 }
 
+void test_sig_MidiParser_nextEventGivesEachSysexState(void) {
+    const uint8_t bytes[] = {
+        0xF0, 0x01, 0x02, 0x03, 0x04, 0xF7, 0xF0, 0x05, 0xF6
+    };
+    const uint8_t* end = bytes + sizeof(bytes);
+    const uint8_t* cursor = bytes;
+    struct sig_MidiEvent event;
+
+    TEST_ASSERT_TRUE(sig_MidiParser_nextEvent(&parser, &cursor, end, 0,
+        &event));
+    TEST_ASSERT_EQUAL_INT(sig_MidiEventType_SYSEX, event.type);
+    TEST_ASSERT_EQUAL_INT(sig_MidiSysexState_IN_PROGRESS, event.sysexState);
+    TEST_ASSERT_TRUE(sig_MidiParser_nextEvent(&parser, &cursor, end, 0,
+        &event));
+    TEST_ASSERT_EQUAL_INT(sig_MidiEventType_SYSEX, event.type);
+    TEST_ASSERT_EQUAL_INT(sig_MidiSysexState_ENDED, event.sysexState);
+    TEST_ASSERT_TRUE(sig_MidiParser_nextEvent(&parser, &cursor, end, 0,
+        &event));
+    TEST_ASSERT_EQUAL_INT(sig_MidiEventType_SYSEX, event.type);
+    TEST_ASSERT_EQUAL_INT(sig_MidiSysexState_CUT_OFF, event.sysexState);
+}
+
 int main(void) {
     UNITY_BEGIN();
 
@@ -264,6 +288,7 @@ int main(void) {
     RUN_TEST(test_sig_MidiParser_resetCutOffIncludesTimeOfSysexStart);
     RUN_TEST(
         test_sig_MidiParser_nextEventLeavesCursorAfterByteThatCompletesEvent);
+    RUN_TEST(test_sig_MidiParser_nextEventGivesEachSysexState);
 
     return UNITY_END();
 }

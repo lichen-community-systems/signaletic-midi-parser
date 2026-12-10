@@ -42,7 +42,7 @@ static void checkSysexEnd(const uint8_t* sysexData, size_t size) {
 static void checkEvent(const struct sig_MidiEvent* event) {
     if (event->type == sig_MidiEventType_MESSAGE) {
         checkMessage(&event->message);
-    } else if (event->type == sig_MidiEventType_SYSEX_CHUNK) {
+    } else if (event->sysexState == sig_MidiSysexState_IN_PROGRESS) {
         checkSysexChunk(event->sysexData, event->sysexSize);
     } else {
         checkSysexEnd(event->sysexData, event->sysexSize);
@@ -56,7 +56,8 @@ static void feedByte(void) {
     struct sig_MidiEvent event;
     if (sig_MidiParser_nextEvent(&parser, &cursor, &byte + 1, 0, &event)) {
         checkEvent(&event);
-        if (event.type == sig_MidiEventType_SYSEX_CUT_OFF) {
+        if (event.type == sig_MidiEventType_SYSEX &&
+            event.sysexState == sig_MidiSysexState_CUT_OFF) {
             __CPROVER_assert(cursor == &byte,
                 "the cursor stays on a byte that cuts off SysEx");
         }

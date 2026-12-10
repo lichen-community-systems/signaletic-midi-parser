@@ -152,7 +152,7 @@ void test_ArduinoMidiInput_sysExWithinBufferSize(void) {
     vectorTest_feed(helloWorldFrame, sizeof(helloWorldFrame));
 
     ASSERT_NUM_EVENTS(1);
-    vectorTest_assertEvent(0, sig_MidiEventType_SYSEX_END, helloWorldFrame,
+    vectorTest_assertEvent(0, sig_MidiTestEventKind_SYSEX_ENDED, helloWorldFrame,
         sizeof(helloWorldFrame));
 
     vectorTest_finish();

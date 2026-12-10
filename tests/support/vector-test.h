@@ -17,7 +17,7 @@
 #define VECTOR_MAX_EVENT_SIZE 16
 
 struct VectorEvent {
-    enum sig_MidiEventType type;
+    enum sig_MidiTestEventKind kind;
     uint8_t bytes[VECTOR_MAX_EVENT_SIZE];
     size_t size;
 };
@@ -48,7 +48,7 @@ static inline void vectorTest_record(void* context,
     TEST_ASSERT_LESS_OR_EQUAL_size_t(VECTOR_MAX_EVENT_SIZE, size);
 
     struct VectorEvent* recorded = &recorder->events[recorder->numEvents];
-    recorded->type = event->type;
+    recorded->kind = sig_MidiTestSupport_eventKind(event);
     memcpy(recorded->bytes, sig_MidiTestSupport_eventBytes(event), size);
     recorded->size = size;
     recorder->numEvents++;
@@ -104,8 +104,8 @@ static inline void vectorTest_assertSameEvents(void) {
     TEST_ASSERT_EQUAL_size_t(expected->numEvents, actual->numEvents);
 
     for (size_t i = 0; i < expected->numEvents; i++) {
-        TEST_ASSERT_EQUAL_INT(expected->events[i].type,
-            actual->events[i].type);
+        TEST_ASSERT_EQUAL_INT(expected->events[i].kind,
+            actual->events[i].kind);
         TEST_ASSERT_EQUAL_size_t(expected->events[i].size,
             actual->events[i].size);
         TEST_ASSERT_EQUAL_MEMORY(expected->events[i].bytes,
@@ -129,11 +129,11 @@ static inline void vectorTest_finish(void) {
 }
 
 static inline void vectorTest_assertEvent(size_t index,
-    enum sig_MidiEventType type, const uint8_t* bytes, size_t size) {
+    enum sig_MidiTestEventKind kind, const uint8_t* bytes, size_t size) {
     TEST_ASSERT_LESS_THAN_size_t(vectorTest.parserEvents.numEvents, index);
 
     const struct VectorEvent* event = &vectorTest.parserEvents.events[index];
-    TEST_ASSERT_EQUAL_INT(type, event->type);
+    TEST_ASSERT_EQUAL_INT(kind, event->kind);
     TEST_ASSERT_EQUAL_size_t(size, event->size);
     if (size > 0) {
         TEST_ASSERT_EQUAL_HEX8_ARRAY(bytes, event->bytes, size);
@@ -148,9 +148,9 @@ static inline void vectorTest_assertSysex(const uint8_t* expected,
 
     for (size_t i = 0; i < events->numEvents; i++) {
         const struct VectorEvent* event = &events->events[i];
-        enum sig_MidiEventType type = i == events->numEvents - 1 ?
-            sig_MidiEventType_SYSEX_END : sig_MidiEventType_SYSEX_CHUNK;
-        TEST_ASSERT_EQUAL_INT(type, event->type);
+        enum sig_MidiTestEventKind kind = i == events->numEvents - 1 ?
+            sig_MidiTestEventKind_SYSEX_ENDED : sig_MidiTestEventKind_SYSEX_IN_PROGRESS;
+        TEST_ASSERT_EQUAL_INT(kind, event->kind);
         TEST_ASSERT_LESS_OR_EQUAL_size_t(size, offset + event->size);
         TEST_ASSERT_EQUAL_MEMORY(expected + offset, event->bytes, event->size);
         offset += event->size;
@@ -167,18 +167,18 @@ static inline void vectorTest_assertSysex(const uint8_t* expected,
 #define ASSERT_NUM_EVENTS(count) \
     TEST_ASSERT_EQUAL_size_t((count), vectorTest.parserEvents.numEvents)
 
-#define ASSERT_EVENT(index, type, ...) do { \
+#define ASSERT_EVENT(index, kind, ...) do { \
     const uint8_t expected[] = {__VA_ARGS__}; \
-    vectorTest_assertEvent((index), (type), expected, sizeof(expected)); \
+    vectorTest_assertEvent((index), (kind), expected, sizeof(expected)); \
 } while (0)
 
 #define ASSERT_MESSAGE(index, ...) \
-    ASSERT_EVENT((index), sig_MidiEventType_MESSAGE, __VA_ARGS__)
+    ASSERT_EVENT((index), sig_MidiTestEventKind_MESSAGE, __VA_ARGS__)
 
 #define ASSERT_SYSEX_CHUNK(index, ...) \
-    ASSERT_EVENT((index), sig_MidiEventType_SYSEX_CHUNK, __VA_ARGS__)
+    ASSERT_EVENT((index), sig_MidiTestEventKind_SYSEX_IN_PROGRESS, __VA_ARGS__)
 
 #define ASSERT_SYSEX_END(index, ...) \
-    ASSERT_EVENT((index), sig_MidiEventType_SYSEX_END, __VA_ARGS__)
+    ASSERT_EVENT((index), sig_MidiTestEventKind_SYSEX_ENDED, __VA_ARGS__)
 
 #endif // VECTOR_TEST_H

@@ -87,13 +87,13 @@ static const uint8_t reservedMessage1WithDataBytes[] = {
 #define FEED_ARRAY(array) vectorTest_feed((array), sizeof(array))
 
 #define ASSERT_MESSAGE_IS(index, array) vectorTest_assertEvent((index), \
-    sig_MidiEventType_MESSAGE, (array), sizeof(array))
+    sig_MidiTestEventKind_MESSAGE, (array), sizeof(array))
 
 #define ASSERT_SYSEX_END_IS(index, array) vectorTest_assertEvent((index), \
-    sig_MidiEventType_SYSEX_END, (array), sizeof(array))
+    sig_MidiTestEventKind_SYSEX_ENDED, (array), sizeof(array))
 
 #define ASSERT_SYSEX_CUT_OFF_IS(index, array) vectorTest_assertEvent((index), \
-    sig_MidiEventType_SYSEX_CUT_OFF, (array), sizeof(array))
+    sig_MidiTestEventKind_SYSEX_CUT_OFF, (array), sizeof(array))
 
 void setUp(void) {
     vectorTest_init(VECTOR_SYSEX_BUFFER_SIZE);

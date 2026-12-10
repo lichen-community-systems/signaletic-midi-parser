@@ -70,7 +70,7 @@ int main(void) {
 }
 ```
 
-MIDI messages have a type of `sig_MidiEventType_MESSAGE`, and the message is contained in the `message` field. For the SysEx event types (`sig_MidiEventType_SYSEX_CHUNK`, `sig_MidiEventType_SYSEX_END`, and `sig_MidiEventType_SYSEX_CUT_OFF`), `sysexData` contains a `sysexSize` chunk of data.
+MIDI messages have a type of `sig_MidiEventType_MESSAGE`, and the message is contained in the `message` field. SysEx events have a type of `sig_MidiEventType_SYSEX`. `sysexData` contains a `sysexSize` chunk of data, and `sysexState` contains the message's state.
 
 ### Event Times
 
@@ -80,7 +80,7 @@ A caller that has a time for each byte can look up the event's last byte's time 
 
 ### Cursor Position
 
-When `sig_MidiParser_nextEvent()` returns an event, the cursor will be positioned just after the event's last byte. However, for SysEx messages that were cut off (i.e. an event of type `sig_MidiEventType_SYSEX_CUT_OFF`), the cursor will remain on the status byte that interrupted the SysEx message. 
+When `sig_MidiParser_nextEvent()` produces an event, the cursor will be positioned just after the event's last byte. However, for SysEx messages that were cut off (i.e. a SysEx event whose `sysexState` is `sig_MidiSysexState_CUT_OFF`), the cursor will remain on the status byte that interrupted the SysEx message. 
 
 ### Callback-Based Example
 
@@ -165,9 +165,13 @@ int main(void) {
 
 ### SysEx Messages
 
-The final chunk of a complete SysEx message will be terminated with an End of Exclusive (`0xF7`) byte. If the SysEx message was interrupted by a status byte or a parser reset, it won't include the `0xF7` byte and the final chunk may be empty. `sig_MidiParser_nextEvent()` and `sig_MidiParser_reset()` return the final chunk of an interrupted message as a `sig_MidiEventType_SYSEX_CUT_OFF` event.
+The final chunk of a complete SysEx message will be terminated with an End of Exclusive (`0xF7`) byte. If the SysEx message was interrupted by a status byte or a parser reset, it won't include the `0xF7` byte and the final chunk may be empty. `sig_MidiParser_nextEvent()` and `sig_MidiParser_reset()` return the final chunk of an interrupted message as a SysEx event with a `sysexState` of `sig_MidiSysexState_CUT_OFF`.
 
-`sig_MidiCallbackParser` passes each chunk to the SysEx callback with a state. The state is `sig_MidiSysexState_IN_PROGRESS` for a chunk that fills the SysEx buffer, `sig_MidiSysexState_ENDED` for the chunk that ends with `0xF7`, and `sig_MidiSysexState_CUT_OFF` for the final chunk of an interrupted message.
+SysEx event states are:
+
+* `sig_MidiSysexState_IN_PROGRESS` when more chunks are expected in future events 
+* `sig_MidiSysexState_ENDED` when the event's SysEx chunk is the last one (i.e. the SysEx message was successfully received and the last byte contains `0xF7`).
+* `sig_MidiSysexState_CUT_OFF` when a SysEx message has been interrupted and this event contains its last chunk.
 
 ### Constraints
 

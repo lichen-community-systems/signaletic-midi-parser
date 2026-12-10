@@ -142,7 +142,8 @@ void test_sig_MidiParserChecker_recordsFirstViolation(void) {
     noteOn.message = (struct sig_MidiMessage) {{0x90, 0x3C, 0}, 2};
     const uint8_t end[] = {0x04, 0xF7};
     struct sig_MidiEvent sysexEnd = {0};
-    sysexEnd.type = sig_MidiEventType_SYSEX_END;
+    sysexEnd.type = sig_MidiEventType_SYSEX;
+    sysexEnd.sysexState = sig_MidiSysexState_ENDED;
     sysexEnd.sysexData = end;
     sysexEnd.sysexSize = sizeof(end);
 

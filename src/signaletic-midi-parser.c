@@ -10,7 +10,7 @@ extern inline bool sig_MidiParser_isNoteOff(const uint8_t* message, size_t size)
 extern inline uint8_t sig_MidiParser_messageDataSize(uint8_t status);
 
 extern inline void sig_MidiParser_endSysexMessage(struct sig_MidiParser* self,
-    enum sig_MidiEventType type, struct sig_MidiEvent* event);
+    enum sig_MidiSysexState state, struct sig_MidiEvent* event);
 
 extern inline bool sig_MidiParser_reset(struct sig_MidiParser* self,
     struct sig_MidiEvent* event);
@@ -58,8 +58,7 @@ extern inline bool sig_MidiParser_readSysexByte(struct sig_MidiParser* self,
     self->sysexWriteIdx++;
 
     if (byte == sig_MIDI_STATUS_SYSEX_END) {
-        sig_MidiParser_endSysexMessage(self, sig_MidiEventType_SYSEX_END,
-            event);
+        sig_MidiParser_endSysexMessage(self, sig_MidiSysexState_ENDED, event);
         return true;
     }
 
@@ -68,9 +67,10 @@ extern inline bool sig_MidiParser_readSysexByte(struct sig_MidiParser* self,
     }
 
     self->sysexWriteIdx = 0;
-    event->type = sig_MidiEventType_SYSEX_CHUNK;
+    event->type = sig_MidiEventType_SYSEX;
     event->sysexData = self->sysexBuffer;
     event->sysexSize = self->sysexBufferSize;
+    event->sysexState = sig_MidiSysexState_IN_PROGRESS;
     event->firstByteTime = self->sysexTime;
 
     return true;
@@ -207,8 +207,8 @@ extern inline bool sig_MidiParser_nextEvent(struct sig_MidiParser* self,
     while (!hasEvent && next < end) {
         uint8_t byte = *next;
         if (sig_MidiParser_shouldInterruptSysex(self, byte)) {
-            sig_MidiParser_endSysexMessage(self,
-                sig_MidiEventType_SYSEX_CUT_OFF, event);
+            sig_MidiParser_endSysexMessage(self, sig_MidiSysexState_CUT_OFF,
+                event);
             hasEvent = true;
         } else {
             next++;

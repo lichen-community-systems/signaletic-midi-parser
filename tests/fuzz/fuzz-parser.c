@@ -27,7 +27,7 @@ enum FeedMode {
 };
 
 struct Event {
-    enum sig_MidiEventType type;
+    enum sig_MidiTestEventKind kind;
     size_t offset;
     size_t size;
 };
@@ -77,7 +77,7 @@ static void recordEvent(void* context, const struct sig_MidiEvent* event) {
     }
 
     struct Event* recorded = &target->events[target->numEvents];
-    recorded->type = event->type;
+    recorded->kind = sig_MidiTestSupport_eventKind(event);
     recorded->offset = target->numBytes;
     recorded->size = size;
     memcpy(target->bytes + target->numBytes,
@@ -191,8 +191,8 @@ static void compareEvents(void) {
     for (size_t i = 0; i < numEvents; i++) {
         const struct Event* expected = &modelTarget.events[i];
         const struct Event* actual = &parserTarget.events[i];
-        if (expected->type != actual->type) {
-            fail("Event types differ", i);
+        if (expected->kind != actual->kind) {
+            fail("Event kinds differ", i);
         }
 
         if (expected->size != actual->size ||

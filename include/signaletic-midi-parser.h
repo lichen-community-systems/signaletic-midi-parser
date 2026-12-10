@@ -97,9 +97,13 @@ struct sig_MidiMessage {
 
 enum sig_MidiEventType {
     sig_MidiEventType_MESSAGE,
-    sig_MidiEventType_SYSEX_CHUNK,
-    sig_MidiEventType_SYSEX_END,
-    sig_MidiEventType_SYSEX_CUT_OFF
+    sig_MidiEventType_SYSEX
+};
+
+enum sig_MidiSysexState {
+    sig_MidiSysexState_IN_PROGRESS,
+    sig_MidiSysexState_ENDED,
+    sig_MidiSysexState_CUT_OFF
 };
 
 struct sig_MidiEvent {
@@ -129,6 +133,8 @@ struct sig_MidiEvent {
      * can be smaller, or empty.
      */
     size_t sysexSize;
+
+    enum sig_MidiSysexState sysexState;
 
     /**
      * @brief The time when the event's first byte was received.
@@ -178,7 +184,7 @@ enum sig_MidiParser_Status sig_MidiParser_init(struct sig_MidiParser* self,
  * The cursor argument is incremented as each byte is read.
  *
  * If a SysEx messages was interrupted by a status byte,
- * this function will return a sig_MidiEventType_SYSEX_CUT_OFF event.
+ * this function will return a SysEx event with a sysexState of sig_MidiSysexState_CUT_OFF.
  * The cursor will be left on the status byte.
  *
  * @param self the parser instance to use
@@ -219,7 +225,7 @@ bool sig_MidiParser_readSysexByte(struct sig_MidiParser* self, uint8_t byte,
 
 // Unsupported, non-API function.
 inline void sig_MidiParser_endSysexMessage(struct sig_MidiParser* self,
-    enum sig_MidiEventType type, struct sig_MidiEvent* event);
+    enum sig_MidiSysexState state, struct sig_MidiEvent* event);
 
 // Unsupported, non-API function.
 bool sig_MidiParser_readRealtimeByte(struct sig_MidiParser* self,
@@ -236,12 +242,6 @@ bool sig_MidiParser_readDataByte(struct sig_MidiParser* self, uint8_t byte,
 // Unsupported, non-API function.
 void sig_MidiParser_setMessageEvent(struct sig_MidiEvent* event,
     struct sig_MidiMessage message, uint32_t time);
-
-enum sig_MidiSysexState {
-    sig_MidiSysexState_IN_PROGRESS,
-    sig_MidiSysexState_ENDED,
-    sig_MidiSysexState_CUT_OFF
-};
 
 typedef void (*sig_MidiCallbackParser_MessageCallback)(void* context,
     struct sig_MidiMessage message, uint32_t firstByteTime);
@@ -400,10 +400,11 @@ inline uint8_t sig_MidiParser_messageDataSize(uint8_t status) {
 }
 
 inline void sig_MidiParser_endSysexMessage(struct sig_MidiParser* self,
-    enum sig_MidiEventType type, struct sig_MidiEvent* event) {
-    event->type = type;
+    enum sig_MidiSysexState state, struct sig_MidiEvent* event) {
+    event->type = sig_MidiEventType_SYSEX;
     event->sysexData = self->sysexBuffer;
     event->sysexSize = self->sysexWriteIdx;
+    event->sysexState = state;
     event->firstByteTime = self->sysexTime;
     self->isParsingSysex = false;
     self->sysexWriteIdx = 0;
@@ -419,8 +420,7 @@ inline bool sig_MidiParser_reset(struct sig_MidiParser* self,
         return false;
     }
 
-    sig_MidiParser_endSysexMessage(self, sig_MidiEventType_SYSEX_CUT_OFF,
-        event);
+    sig_MidiParser_endSysexMessage(self, sig_MidiSysexState_CUT_OFF, event);
 
     return true;
 }
@@ -435,15 +435,8 @@ inline void sig_MidiCallbackParser_dispatchEvent(
         return;
     }
 
-    enum sig_MidiSysexState state = sig_MidiSysexState_CUT_OFF;
-    if (event->type == sig_MidiEventType_SYSEX_CHUNK) {
-        state = sig_MidiSysexState_IN_PROGRESS;
-    } else if (event->type == sig_MidiEventType_SYSEX_END) {
-        state = sig_MidiSysexState_ENDED;
-    }
-
     self->callbacks.onSysex(self->context, event->sysexData,
-        event->sysexSize, state, event->firstByteTime);
+        event->sysexSize, event->sysexState, event->firstByteTime);
 }
 
 inline void sig_MidiCallbackParser_reset(struct sig_MidiCallbackParser* self) {
